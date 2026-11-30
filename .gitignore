@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.hypothesis/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Secrets & OS
+.env
+.DS_Store
+
+KIRO_USAGE.md
