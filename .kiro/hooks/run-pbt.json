@@ -1,0 +1,15 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "run-pbt",
+      "trigger": "PostFileSave",
+      "action": {
+        "type": "command",
+        "command": ".venv/bin/python -m pytest tests/ -q"
+      },
+      "matcher": "backend/.*\\.py$",
+      "enabled": true
+    }
+  ]
+}
