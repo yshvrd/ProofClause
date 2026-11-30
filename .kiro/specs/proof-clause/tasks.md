@@ -198,35 +198,35 @@ Implement ProofClause — a neuro-symbolic contract and policy contradiction pro
   - Run the full `pytest tests/` suite including MCP and PBT tests; ensure all pass
   - Ensure all tests pass, ask the user if questions arise.
 
-- [ ] 15. Scaffold and implement `frontend/` — TypeScript types and API client
-  - [ ] 15.1 Run `npm create vite@latest frontend -- --template react-ts`; configure dark-blueprint base theme in `frontend/src/index.css`
+- [x] 15. Scaffold and implement `frontend/` — TypeScript types and API client
+  - [x] 15.1 Run `npm create vite@latest frontend -- --template react-ts`; configure dark-blueprint base theme in `frontend/src/index.css`
     - Add a blueprint-grid CSS background and dark colour tokens (`--bg`, `--surface`, `--accent`, `--conflict`)
     - _Requirements: 11.4_
-  - [ ] 15.2 Create `frontend/src/types/index.ts` manually mirroring all backend Pydantic schemas
+  - [x] 15.2 Create `frontend/src/types/index.ts` manually mirroring all backend Pydantic schemas
     - `ClauseType`, `Jurisdiction`, `R1Clause`–`R6Clause`, `Clause`, `Counterexample`, `ProofTrace`, `Verdict`
     - _Requirements: 11.1, 11.2, 11.3_
-  - [ ] 15.3 Create `frontend/src/api/client.ts` with typed fetch wrappers for `GET /api/presets`, `POST /api/analyze`, `POST /api/simulate`
+  - [x] 15.3 Create `frontend/src/api/client.ts` with typed fetch wrappers for `GET /api/presets`, `POST /api/analyze`, `POST /api/simulate`
     - _Requirements: 7.1, 8.1, 9.1_
 
-- [ ] 16. Implement the three-pane React layout and components
-  - [ ] 16.1 Implement the left pane (`frontend/src/components/LeftPane.tsx`)
+- [x] 16. Implement the three-pane React layout and components
+  - [x] 16.1 Implement the left pane (`frontend/src/components/LeftPane.tsx`)
     - Preset selector dropdown (`GET /api/presets`), jurisdiction toggle (India / US/California / Internal Logic Only), plain-text contract paste area, colliding-clause quote highlights with conflict indicators
     - On jurisdiction change re-submit current clause set to `POST /api/analyze`
     - _Requirements: 11.1, 10.1, 10.2_
-  - [ ] 16.2 Implement the center pane (`frontend/src/components/CenterPane.tsx`)
+  - [x] 16.2 Implement the center pane (`frontend/src/components/CenterPane.tsx`)
     - `ConflictGraph` component: nodes per clause, edges per detected contradiction using SVG or a lightweight graph lib
     - `ProofTrace` panel: render `Verdict.proof_traces` as plain-English cards
     - _Requirements: 11.2_
-  - [ ] 16.3 Implement the right pane (`frontend/src/components/RightPane.tsx`)
+  - [x] 16.3 Implement the right pane (`frontend/src/components/RightPane.tsx`)
     - Counterexample Sliders for `days_late`, `deposit_amount`, `notice_days`; each change fires `POST /api/simulate` with the active `session_id`
     - Display updated verdict, SAT/UNSAT badge, and ₹/$ overcharge amount in real time
     - _Requirements: 11.3, 8.1_
-  - [ ] 16.4 Implement `useAnalysis` hook (`frontend/src/hooks/useAnalysis.ts`)
+  - [x] 16.4 Implement `useAnalysis` hook (`frontend/src/hooks/useAnalysis.ts`)
     - Track `highlighting: 'ok' | 'failed'` and `graphEdges: 'ok' | 'failed'` independently
     - Render partial success when one pane fails but the other succeeds; surface full failure only when both fail
     - Store `AnalysisState = {verdict, presetId?, jurisdiction, sliders, sourceText}` in React state
     - _Requirements: 11.5_
-  - [ ] 16.5 Wire `App.tsx` to compose all three panes, pass shared `AnalysisState` down, and add CORS origin config to FastAPI so the Vite dev server can reach the backend
+  - [x] 16.5 Wire `App.tsx` to compose all three panes, pass shared `AnalysisState` down, and add CORS origin config to FastAPI so the Vite dev server can reach the backend
     - _Requirements: 11.1, 11.2, 11.3_
   - [ ]* 16.6 Write Vitest component tests for the three panes
     - Slider change triggers `POST /api/simulate`

@@ -5,29 +5,31 @@ Design
 SimSession holds the *base* Z3 Solver containing only relational and
 statutory constraints.  Slider-overridable variables (``deposit_amount``,
 ``days_late``, ``party_a_notice_days``, ``party_b_notice_days``) are
-intentionally **not** bound in the base solver — they remain free
-variables.
+intentionally **not** bound in the base solver — they remain free variables.
 
 Each ``simulate(overrides)`` call:
 1. Pushes a Z3 scope.
-2. Asserts the override values as ``assert_and_track`` inside that scope.
+2. Asserts all merged slider values as ``assert_and_track`` inside that scope.
 3. Calls ``solver.check()``.
-4. Pops the scope (regardless of result).
+4. Pops the scope (regardless of result), restoring the base solver state.
 
-This guarantees that the base solver is never mutated by slider changes,
-so moving a slider back below the contradiction threshold cleanly restores
-SAT.
+This guarantees that the base solver is never mutated by slider changes, so
+moving a slider back below the contradiction threshold cleanly restores SAT.
 
-R2 special handling (Req 8.1 / design.md)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-The base solver contains the cap promise
-``daily_accrual_rate * days_late <= late_fee_cap``.  When
-``simulate({'days_late': d})`` is called:
-  - ``days_late == d`` is pushed, together with the promise.
-  - If ``rate * d > cap`` then the promise is UNSAT → returns UNSAT.
-  - If ``rate * d <= cap`` → returns SAT.
-This is precisely the "exact threshold flip" behaviour specified in the
-task constraints.
+UNSAT core strategy
+~~~~~~~~~~~~~~~~~~~
+Z3's ``unsat_core()`` returns ONE minimal unsatisfiable subset — not all
+conflicting clauses.  To report ALL conflicting clauses, ``simulate()`` re-checks
+each clause individually under its own push/pop after the combined check, and
+unions the results.
+
+Counterexample strategy
+~~~~~~~~~~~~~~~~~~~~~~~
+The counterexample in a simulate response reflects the *actual slider values*
+sent in this call, with derived fields (R2 overcharge, R1 excess, R6 overage)
+recomputed from those values.  This means sliding a conflicting value past
+its threshold immediately clears that clause from both
+``conflicting_clause_ids`` and the counterexample.
 """
 
 from __future__ import annotations
@@ -38,47 +40,34 @@ from typing import Sequence
 import z3
 
 from .compiler import (
-    _build_unsat_verdict,
-    _extract_ce_from_clauses,
     _compile_clause,
     compile_contract_base,
     CompileContext,
+    _r1_statutory_multiplier,
 )
 from .models import (
     Clause,
     Counterexample,
     Jurisdiction,
+    ProofTrace,
     R1Clause,
     R2Clause,
     R3Clause,
+    R4Clause,
+    R5Clause,
+    R6Clause,
     Verdict,
 )
 
 
 class SimSession:
-    """Incremental re-solve session built on Z3 push/pop.
+    """Incremental re-solve session built on Z3 push/pop."""
 
-    Parameters
-    ----------
-    clauses:
-        The validated clause list for this session.
-    jurisdiction:
-        Active statutory overlay.
-    """
-
-    def __init__(
-        self,
-        clauses: Sequence[Clause],
-        jurisdiction: Jurisdiction,
-    ) -> None:
+    def __init__(self, clauses: Sequence[Clause], jurisdiction: Jurisdiction) -> None:
         self._clauses = list(clauses)
         self._jurisdiction = jurisdiction
-        self.session_id: str | None = None  # Populated by analyzer
-        # Build the base context — no concrete slider values asserted.
+        self.session_id: str | None = None          # populated by analyzer
         self._ctx = compile_contract_base(clauses, jurisdiction)
-        # Slider defaults derived from the original clause fields, so that
-        # simulate({}) reproduces the static compile verdict and overrides
-        # replace these defaults.
         self._slider_defaults = _slider_defaults(self._clauses)
 
     # ------------------------------------------------------------------
@@ -91,108 +80,57 @@ class SimSession:
         Parameters
         ----------
         overrides:
-            Mapping of slider variable name → concrete value.  Supported
-            keys: ``deposit_amount``, ``days_late``, ``party_a_notice_days``,
-            ``party_b_notice_days``.  Keys not provided fall back to the
-            defaults derived from the original clause fields (e.g. the R1
-            deposit amount, the R3 notice periods, and the R2 minimum
-            contradiction day).
-
-        Returns
-        -------
-        Verdict
-            SAT when all values satisfy the base constraints, UNSAT with
-            an updated counterexample when they violate any constraint.
+            Slider variable name → concrete value.  Supported keys:
+            ``deposit_amount``, ``days_late``, ``party_a_notice_days``,
+            ``party_b_notice_days``.  Missing keys fall back to defaults
+            derived from the original clause fields.
         """
-        # Merge: original clause values first, then user overrides on top
-        merged: dict[str, Decimal] = dict(self._slider_defaults)
-        for field, value in overrides.items():
-            merged[field] = value
+        # Merge: clause defaults first, then user overrides on top
+        merged: dict[str, Decimal] = {**self._slider_defaults, **overrides}
 
         solver = self._ctx.solver
-
         solver.push()
         try:
-            for field_name, value in merged.items():
-                var = self._ctx.var.get(field_name)
-                if var is None:
-                    continue  # unknown override key
-                solver.assert_and_track(
-                    var == _coerce(var, value), f"sim({field_name})"
-                )
+            # Assert all merged slider values into the current scope
+            for field, value in merged.items():
+                var = self._ctx.var.get(field)
+                if var is not None:
+                    solver.assert_and_track(
+                        var == _coerce(var, value), f"sim({field})"
+                    )
 
-            result = solver.check()
+            combined_result = solver.check()
 
-            if result == z3.sat:
+            if combined_result == z3.sat:
                 return Verdict(
                     status="SAT",
                     conflicting_clause_ids=[],
                     proof_traces=[],
                     counterexample=None,
-                    disclaimers=[],
+                    disclaimers=_disclaimers(self._clauses, self._jurisdiction),
                 )
 
-            if result == z3.unsat:
-                # Substitute the merged slider values into the clause list so
-                # the counterexample reflects the current slider positions.
-                sub_clauses = _substitute_sliders(self._clauses, merged)
-                
-                # Collect all conflicting clause IDs by checking each clause
-                # under the active jurisdiction with the merged slider values
-                all_conflicting_ids = set()
-                
-                # First, get the core from the combined check
-                core_labels = [str(c) for c in solver.unsat_core()]
-                for label in core_labels:
-                    if label.startswith("s("):
-                        continue
-                    cid = self._ctx.name_of.get(label)
-                    if cid and not label.startswith("sim("):
-                        all_conflicting_ids.add(cid)
-                
-                # Second, check each clause individually to catch ALL conflicts
-                for clause in sub_clauses:
-                    if clause.clause_id in all_conflicting_ids:
-                        continue
-                    
-                    # Create a temporary solver with only this clause's constraints
-                    temp_solver = z3.Solver()
-                    temp_solver.set(unsat_core=True)
-                    temp_ctx = CompileContext()
-                    temp_ctx.var = dict(self._ctx.var)
-                    temp_ctx.solver = temp_solver
-                    
-                    # Compile this single clause
-                    _compile_clause(temp_ctx, clause, self._jurisdiction, bind_sliders=True)
-                    
-                    # Check if this single clause is UNSAT
-                    if temp_solver.check() == z3.unsat:
-                        all_conflicting_ids.add(clause.clause_id)
-                
-                # Sort deterministically
-                clause_ids = sorted(all_conflicting_ids)
-                
-                # Build verdict with ALL conflicting clauses
-                verdict = _build_unsat_verdict(
-                    self._ctx,
-                    clauses=sub_clauses,
-                    jurisdiction=self._jurisdiction,
+            if combined_result == z3.unsat:
+                # Identify ALL individually conflicting clauses.
+                # Z3's minimal core may omit some; we re-check each clause.
+                conflicting_ids = _find_all_conflicting(
+                    self._ctx, self._clauses, self._jurisdiction, merged
                 )
-                
-                # Overlay the concrete slider values and recompute derived fields
-                if verdict.counterexample is not None:
-                    values = dict(verdict.counterexample.values)
-                    values.update(merged)
-                    # Recompute R2 overcharge at the current days_late
-                    _refresh_derived(values, sub_clauses)
-                    verdict = verdict.model_copy(
-                        update={"counterexample": Counterexample(values=values)}
-                    )
-                else:
-                    verdict = verdict.model_copy(
-                        update={"counterexample": Counterexample(values=dict(merged))}
-                    )
-                return verdict
+
+                proof_traces = _build_sim_proof_traces(
+                    conflicting_ids, self._clauses, self._jurisdiction, merged
+                )
+                counterexample = _build_sim_counterexample(
+                    conflicting_ids, self._clauses, self._jurisdiction, merged
+                )
+
+                return Verdict(
+                    status="UNSAT",
+                    conflicting_clause_ids=sorted(conflicting_ids),
+                    proof_traces=proof_traces,
+                    counterexample=counterexample,
+                    disclaimers=_disclaimers(self._clauses, self._jurisdiction),
+                )
 
             raise RuntimeError(f"Z3 returned unknown: {solver.reason_unknown()}")
 
@@ -201,9 +139,265 @@ class SimSession:
 
 
 # ---------------------------------------------------------------------------
-# Utility
+# Conflict detection
 # ---------------------------------------------------------------------------
 
+def _find_all_conflicting(
+    ctx: CompileContext,
+    clauses: list[Clause],
+    jurisdiction: Jurisdiction,
+    merged: dict[str, Decimal],
+) -> list[str]:
+    """Return every clause ID that is individually UNSAT under the merged values.
+
+    Strategy: for each clause, build a fresh one-clause solver, assert the merged
+    slider values, and check.  Clauses that are UNSAT in isolation are conflicting.
+    """
+    conflicting: list[str] = []
+    for clause in clauses:
+        if _clause_is_conflicting(clause, jurisdiction, merged):
+            conflicting.append(clause.clause_id)
+    return conflicting
+
+
+def _clause_is_conflicting(
+    clause: Clause,
+    jurisdiction: Jurisdiction,
+    merged: dict[str, Decimal],
+) -> bool:
+    """Check if a single clause is UNSAT under the merged slider values.
+
+    Uses bind_sliders=False (relational constraints only), then asserts the
+    merged slider values via push/pop.  This mirrors the SimSession base-solver
+    pattern and avoids the double-binding conflict that arises when
+    bind_sliders=True asserts the clause's own field value AND the override
+    simultaneously asserts a different value for the same variable.
+    """
+    from .compiler import compile_contract_base as _ccb
+    temp_ctx = _ccb([clause], jurisdiction)
+
+    temp_ctx.solver.push()
+    try:
+        for field, value in merged.items():
+            var = temp_ctx.var.get(field)
+            if var is not None:
+                temp_ctx.solver.assert_and_track(
+                    var == _coerce(var, value), f"sim({field})"
+                )
+        return temp_ctx.solver.check() == z3.unsat
+    finally:
+        temp_ctx.solver.pop()
+
+
+# ---------------------------------------------------------------------------
+# Counterexample construction from slider values
+# ---------------------------------------------------------------------------
+
+def _build_sim_counterexample(
+    conflict_ids: list[str],
+    clauses: list[Clause],
+    jurisdiction: Jurisdiction,
+    merged: dict[str, Decimal],
+) -> Counterexample | None:
+    """Build a counterexample that reflects the ACTUAL slider positions.
+
+    For each conflicting clause, computes derived fields (overcharge, excess
+    deposit, overage minutes) from the merged slider values rather than the
+    original clause fields.
+    """
+    values: dict[str, Decimal] = {}
+    id_set = set(conflict_ids)
+
+    for clause in clauses:
+        if clause.clause_id not in id_set:
+            continue
+
+        if isinstance(clause, R1Clause):
+            dep = merged.get("deposit_amount", clause.deposit_amount)
+            rent = clause.monthly_rent
+            values["deposit_amount"] = dep
+            values["monthly_rent"] = rent
+            multiplier = _r1_statutory_multiplier(clause, jurisdiction)
+            if multiplier is not None:
+                cap = multiplier * rent
+                values["statutory_cap"] = cap
+                excess = dep - cap
+                if excess > Decimal("0"):
+                    values["excess_deposit"] = excess
+
+        elif isinstance(clause, R2Clause):
+            rate = clause.daily_accrual_rate
+            # Resolve flat cap
+            if clause.late_fee_cap is not None:
+                cap = clause.late_fee_cap
+            elif clause.late_fee_cap_pct is not None and clause.base_amount is not None:
+                cap = clause.late_fee_cap_pct / Decimal("100") * clause.base_amount
+            else:
+                continue
+            days = merged.get("days_late", Decimal("30"))
+            values["days_late"] = days
+            values["late_fee_cap"] = cap
+            values["daily_accrual_rate"] = rate
+            overcharge = rate * days - cap
+            if overcharge > Decimal("0"):
+                values["overcharge"] = overcharge
+
+        elif isinstance(clause, R3Clause):
+            pa = merged.get("party_a_notice_days", Decimal(str(clause.party_a_notice_days)))
+            pb = merged.get("party_b_notice_days", Decimal(str(clause.party_b_notice_days)))
+            values["party_a_notice_days"] = pa
+            values["party_b_notice_days"] = pb
+            if clause.minimum_notice_days is not None:
+                values["minimum_notice_days"] = Decimal(str(clause.minimum_notice_days))
+
+        elif isinstance(clause, R4Clause):
+            values["opt_out_days"] = Decimal(str(clause.opt_out_days))
+            values["billing_cycle_days"] = Decimal(str(clause.billing_cycle_days))
+
+        elif isinstance(clause, R5Clause):
+            values["aggregate_liability_cap"] = clause.aggregate_liability_cap
+            values["indemnity_uncapped"] = Decimal("1") if clause.indemnity_uncapped else Decimal("0")
+
+        elif isinstance(clause, R6Clause):
+            uptime = clause.uptime_percent
+            excluded = clause.excluded_maintenance_minutes
+            allowed = (Decimal("1") - uptime / Decimal("100")) * Decimal("43200")
+            values["excluded_maintenance_minutes"] = excluded
+            values["allowed_downtime_minutes"] = allowed
+            overage = excluded - allowed
+            if overage > Decimal("0"):
+                values["overage_minutes"] = overage
+
+    return Counterexample(values=values) if values else None
+
+
+# ---------------------------------------------------------------------------
+# Proof trace construction for simulate
+# ---------------------------------------------------------------------------
+
+def _build_sim_proof_traces(
+    conflict_ids: list[str],
+    clauses: list[Clause],
+    jurisdiction: Jurisdiction,
+    merged: dict[str, Decimal],
+) -> list[ProofTrace]:
+    """Build a proof trace for each conflicting clause, reflecting current slider values."""
+    from .compiler import _explain, _r1_statutory_multiplier
+    traces: list[ProofTrace] = []
+    clause_map = {c.clause_id: c for c in clauses}
+
+    for cid in sorted(conflict_ids):
+        clause = clause_map.get(cid)
+        if clause is None:
+            traces.append(ProofTrace(clause_ids=[cid], statute_id=None,
+                                     explanation=f"Clause {cid}: contradiction detected."))
+            continue
+
+        statute_id = _statute_id_for(clause, jurisdiction)
+        explanation = _explain_sim(clause, jurisdiction, merged)
+        traces.append(ProofTrace(clause_ids=[cid], statute_id=statute_id,
+                                 explanation=explanation))
+
+    return traces
+
+
+def _statute_id_for(clause: Clause, jurisdiction: Jurisdiction) -> str | None:
+    if isinstance(clause, R1Clause) and jurisdiction == "INDIA":
+        return "IND_MTA_RES_DEPOSIT" if clause.residential else "IND_MTA_NONRES_DEPOSIT"
+    if isinstance(clause, R1Clause) and jurisdiction == "US_CA":
+        return "US_CA_CIV_RES_DEPOSIT" if clause.residential else None
+    if isinstance(clause, R2Clause) and jurisdiction == "INDIA":
+        return "IND_ICA_S74" if clause.escalates_after_default else None
+    if isinstance(clause, R4Clause) and jurisdiction == "INDIA":
+        return "IND_RBI_PREDEBIT_24H"
+    if isinstance(clause, R4Clause) and jurisdiction == "US_CA":
+        return "US_FTC_NEGOPT"
+    return None
+
+
+def _explain_sim(
+    clause: Clause, jurisdiction: Jurisdiction, merged: dict[str, Decimal]
+) -> str:
+    cid = clause.clause_id
+    if isinstance(clause, R1Clause):
+        dep = merged.get("deposit_amount", clause.deposit_amount)
+        multiplier = _r1_statutory_multiplier(clause, jurisdiction)
+        if multiplier is not None:
+            cap = multiplier * clause.monthly_rent
+            excess = dep - cap
+            stat = "IND_MTA_RES_DEPOSIT" if jurisdiction == "INDIA" else "US_CA_CIV_RES_DEPOSIT"
+            return (
+                f"Clause {cid}: security deposit ₹{dep:,.0f} exceeds the "
+                f"statutory cap ₹{cap:,.0f} ({stat}) by ₹{excess:,.0f}."
+            )
+        return f"Clause {cid}: security deposit exceeds the contractual multiplier cap."
+
+    if isinstance(clause, R2Clause):
+        rate = clause.daily_accrual_rate
+        cap = clause.late_fee_cap or Decimal("0")
+        days = merged.get("days_late", Decimal("30"))
+        overcharge = rate * days - cap
+        return (
+            f"Clause {cid}: daily accrual ₹{rate:,.2f}/day × {days:,.0f} days = "
+            f"₹{rate * days:,.2f} exceeds the late-fee cap ₹{cap:,.2f} "
+            f"(overcharge: ₹{overcharge:,.2f})."
+        )
+
+    if isinstance(clause, R3Clause):
+        pa = merged.get("party_a_notice_days", Decimal(str(clause.party_a_notice_days)))
+        pb = merged.get("party_b_notice_days", Decimal(str(clause.party_b_notice_days)))
+        if clause.mutual_termination and pa != pb:
+            return (
+                f"Clause {cid}: mutual termination claimed but notice periods are "
+                f"asymmetric — Party A: {int(pa)} days, Party B: {int(pb)} days."
+            )
+        return (
+            f"Clause {cid}: notice period(s) violate the minimum threshold "
+            f"of {clause.minimum_notice_days} days."
+        )
+
+    if isinstance(clause, R4Clause):
+        if not (clause.cancellation_mechanism and clause.cancellation_mechanism.strip()):
+            return (
+                f"Clause {cid}: auto-renewal lacks a cancellation mechanism "
+                f"(FTC negative-option rule)."
+            )
+        return f"Clause {cid}: opt-out window ({clause.opt_out_days}d) ≥ billing cycle ({clause.billing_cycle_days}d)."
+
+    if isinstance(clause, R5Clause):
+        return (
+            f"Clause {cid}: uncapped indemnity obligation contradicts the "
+            f"aggregate liability cap of {clause.aggregate_liability_cap:,.0f}."
+        )
+
+    if isinstance(clause, R6Clause):
+        allowed = (Decimal("1") - clause.uptime_percent / Decimal("100")) * Decimal("43200")
+        overage = clause.excluded_maintenance_minutes - allowed
+        return (
+            f"Clause {cid}: excluded maintenance {clause.excluded_maintenance_minutes:.0f} min "
+            f"exceeds the {clause.uptime_percent}% SLA downtime budget of {allowed:.1f} min "
+            f"(overage: {overage:.1f} min)."
+        )
+
+    return f"Clause {cid}: contradiction detected."
+
+
+# ---------------------------------------------------------------------------
+# Disclaimers
+# ---------------------------------------------------------------------------
+
+def _disclaimers(clauses: list[Clause], jurisdiction: Jurisdiction) -> list[str]:
+    if jurisdiction == "INDIA" and any(isinstance(c, R1Clause) for c in clauses):
+        return [
+            "Note: Tenancy is a state subject in India. The Model Tenancy Act 2021 "
+            "applies only where enacted by the respective state legislature."
+        ]
+    return []
+
+
+# ---------------------------------------------------------------------------
+# Utilities
+# ---------------------------------------------------------------------------
 
 def _coerce(var: z3.ExprRef, value: Decimal) -> z3.ExprRef:
     """Convert a Decimal to the matching Z3 sort (Int or Real)."""
@@ -213,18 +407,12 @@ def _coerce(var: z3.ExprRef, value: Decimal) -> z3.ExprRef:
 
 
 def _slider_defaults(clauses: Sequence[Clause]) -> dict[str, Decimal]:
-    """Extract the default slider values from the original clause fields.
-
-    These become the baseline passed to the solver in simulate().  When no
-    override is provided for a field, its clause-field value is used so that
-    simulate({}) reproduces the same verdict as a fresh compile_and_solve.
-    """
+    """Extract the default slider values from the original clause fields."""
     defaults: dict[str, Decimal] = {}
     for clause in clauses:
         if isinstance(clause, R1Clause):
             defaults["deposit_amount"] = clause.deposit_amount
         elif isinstance(clause, R2Clause):
-            # min_day for R2: the exact first contradiction day
             rate = clause.daily_accrual_rate
             if rate <= Decimal("0"):
                 continue
@@ -234,50 +422,9 @@ def _slider_defaults(clauses: Sequence[Clause]) -> dict[str, Decimal]:
                 cap = clause.late_fee_cap_pct / Decimal("100") * clause.base_amount
             else:
                 continue
-            min_day = 1 if cap <= Decimal("0") else int(cap / rate) + 1
-            defaults["days_late"] = Decimal(str(min_day))
+            min_day = Decimal("1") if cap <= Decimal("0") else Decimal(str(int(cap / rate) + 1))
+            defaults["days_late"] = min_day
         elif isinstance(clause, R3Clause):
             defaults["party_a_notice_days"] = Decimal(str(clause.party_a_notice_days))
             defaults["party_b_notice_days"] = Decimal(str(clause.party_b_notice_days))
     return defaults
-
-
-def _substitute_sliders(
-    clauses: Sequence[Clause],
-    merged: dict[str, Decimal],
-) -> list[Clause]:
-    """Return a clause list with merged slider values applied to clause fields."""
-    result: list[Clause] = []
-    for clause in clauses:
-        updates: dict = {}
-        if isinstance(clause, R1Clause) and "deposit_amount" in merged:
-            # Ensure we pass Decimal, not float
-            updates["deposit_amount"] = Decimal(str(merged["deposit_amount"]))
-        elif isinstance(clause, R3Clause):
-            if "party_a_notice_days" in merged:
-                # Convert Decimal to int safely
-                dec_val = merged["party_a_notice_days"]
-                updates["party_a_notice_days"] = int(dec_val)
-            if "party_b_notice_days" in merged:
-                dec_val = merged["party_b_notice_days"]
-                updates["party_b_notice_days"] = int(dec_val)
-        result.append(clause.model_copy(update=updates) if updates else clause)
-    return result
-
-
-def _refresh_derived(values: dict[str, Decimal], clauses: Sequence[Clause]) -> None:
-    """Recompute derived fields (R2 overcharge) in the values dict in-place."""
-    for clause in clauses:
-        if isinstance(clause, R2Clause):
-            rate = clause.daily_accrual_rate
-            if "days_late" in values and rate > Decimal("0"):
-                if clause.late_fee_cap is not None:
-                    cap = clause.late_fee_cap
-                elif clause.late_fee_cap_pct is not None and clause.base_amount is not None:
-                    cap = clause.late_fee_cap_pct / Decimal("100") * clause.base_amount
-                else:
-                    continue
-                d = values["days_late"]
-                overcharge = rate * d - cap
-                if overcharge > 0:
-                    values["overcharge"] = overcharge

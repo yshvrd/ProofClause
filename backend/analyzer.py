@@ -26,7 +26,7 @@ from .models import (
     Jurisdiction,
     Verdict,
 )
-from .presets import load_preset
+from .presets import load_preset, list_presets
 from .simulator import SimSession
 
 
