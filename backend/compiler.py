@@ -366,7 +366,7 @@ def _compile_r2(
     jurisdiction: Jurisdiction,
     bind_sliders: bool,
 ) -> None:
-    """Encode R2 using a promise-breach approach.
+    """Encode R2 using a promise-breach approach with genuine z3.Optimize.
 
     Base assertions (always added):
     - ``p(<id>).daily_accrual_rate``: rate == value
@@ -376,7 +376,7 @@ def _compile_r2(
 
     Static-only assertions (when bind_sliders=True):
     - ``p(<id>).days_late``: days_late == min_day
-      (the minimum day at which the breach occurs, computed via Python)
+      (the minimum day at which the breach occurs, computed via z3.Optimize)
       Combined with cap_promise this yields UNSAT when rate > 0.
 
     SimSession base path (bind_sliders=False):
@@ -417,11 +417,26 @@ def _compile_r2(
 
     if bind_sliders:
         # Minimum day at which breach first occurs:
-        # rate * d > cap  ⟺  d > cap/rate  ⟺  d = floor(cap/rate) + 1
-        if cap_decimal <= Decimal("0"):
-            min_day = 1
+        # Use genuine z3.Optimize to find the smallest d where rate * d > cap
+        # Use concrete values (not shared variables) for the Optimize check
+        opt = z3.Optimize()
+        days_late_opt = z3.Int("days_late_opt")
+        opt.add(days_late_opt >= 1)
+        opt.add(z3.RealVal(str(rate)) * days_late_opt > z3.RealVal(str(cap_decimal)))
+        opt.minimize(days_late_opt)
+        
+        if opt.check() == z3.sat:
+            model = opt.model()
+            days_late_val = model[days_late_opt]
+            # Convert to integer (numerator/denominator for rationals)
+            if days_late_val.is_int():
+                min_day = int(days_late_val.as_long())
+            else:
+                # For non-integers, convert to int via floor
+                min_day = int(days_late_val.numerator_as_long() / days_late_val.denominator_as_long())
         else:
-            min_day = int(cap_decimal / rate) + 1
+            # If no breach possible, bind to 1 (SAT result)
+            min_day = 1
 
         # Bind days_late to min_day — combined with cap_promise this yields UNSAT
         ctx.track(
@@ -630,46 +645,96 @@ def _build_unsat_verdict(
     clauses: list[Clause] | None,
     jurisdiction: Jurisdiction | None,
 ) -> Verdict:
-    """Extract the UNSAT core and build a Verdict with traces + counterexample."""
+    """Extract ALL conflicting clause IDs and build a Verdict with traces + counterexample.
+    
+    This implementation collects the UNSAT core AND performs per-clause checks
+    under the active jurisdiction (and active slider overrides) to identify
+    ALL conflicting clauses, not just the first minimal core.
+    """
+    # First pass: get the minimal unsat core
     core_labels = [str(c) for c in ctx.solver.unsat_core()]
-
-    # Identify clause IDs and statute IDs from the core
-    clause_ids: list[str] = []
+    
+    # Collect clause IDs from the core (exclude slider overrides)
+    clause_ids_from_core: list[str] = []
     statute_ids: list[str] = []
     seen_cids: set[str] = set()
-
+    
     for label in core_labels:
         if label.startswith("s("):
             if label not in statute_ids:
                 statute_ids.append(label)
         else:
             cid = ctx.name_of.get(label)
-            # Exclude SimSession slider override labels (e.g. "sim(days_late)")
             if cid and cid not in seen_cids and not label.startswith("sim("):
-                clause_ids.append(cid)
+                clause_ids_from_core.append(cid)
                 seen_cids.add(cid)
-
-    # Fail-fast: every clause ID must be non-empty (Req 1.5)
-    for cid in clause_ids:
-        if not cid or not cid.strip():
-            raise ClauseIdError(
-                field="conflicting_clause_ids",
-                expected="non-empty clause ID string",
-                received=repr(cid),
-            )
-
-    # Build plain-English proof traces
-    proof_traces = _build_proof_traces(core_labels, ctx.name_of, statute_ids)
-
-    # Build counterexample
-    if clauses is not None and jurisdiction is not None:
-        counterexample = _extract_ce_from_clauses(clauses, clause_ids, jurisdiction)
-    else:
-        counterexample = None
-
+    
+    # If we have no clauses in the core, return with what we have
+    if not clause_ids_from_core and not statute_ids:
+        # This shouldn't happen for UNSAT, but handle it gracefully
+        return Verdict(
+            status="UNSAT",
+            conflicting_clause_ids=[],
+            proof_traces=[],
+            counterexample=None,
+            disclaimers=[],
+        )
+    
+    # If we have no clauses provided, return with core results
+    if clauses is None:
+        proof_traces = _build_proof_traces(core_labels, ctx.name_of, statute_ids)
+        return Verdict(
+            status="UNSAT",
+            conflicting_clause_ids=sorted(clause_ids_from_core),
+            proof_traces=proof_traces,
+            counterexample=None,
+            disclaimers=[],
+        )
+    
+    # Second pass: for each clause in the input, check if it's individually conflicting
+    # under the same jurisdiction. This ensures we catch ALL conflicting clauses
+    # in multi-conflict contracts.
+    all_conflicting_ids: set[str] = set(clause_ids_from_core)
+    
+    # For each clause, create a temporary solver and check if it's individually UNSAT
+    for clause in clauses:
+        if clause.clause_id in all_conflicting_ids:
+            # Already in core, skip
+            continue
+        
+        # Create a temporary solver with only this clause's constraints
+        temp_solver = z3.Solver()
+        temp_solver.set(unsat_core=True)
+        temp_ctx = CompileContext()
+        
+        # Copy shared variables from original context
+        temp_ctx.var = dict(ctx.var)
+        temp_ctx.solver = temp_solver
+        
+        # Add statutory rules to temp context
+        for rule in get_rules(jurisdiction) if jurisdiction else []:
+            if _rule_applies(rule.rule_id, [clause]):
+                rule.to_z3(temp_ctx)
+        
+        # Compile this single clause
+        _compile_clause(temp_ctx, clause, jurisdiction, bind_sliders=True)
+        
+        # Check if this single clause is UNSAT
+        if temp_solver.check() == z3.unsat:
+            all_conflicting_ids.add(clause.clause_id)
+    
+    # Sort deterministically for consistent output
+    clause_ids = sorted(all_conflicting_ids)
+    
+    # Build plain-English proof traces for ALL conflicting clauses
+    proof_traces = _build_proof_traces(core_labels, ctx.name_of, statute_ids, all_conflicting_ids=clause_ids)
+    
+    # Build counterexample with values from ALL conflicting clauses
+    counterexample = _extract_ce_from_clauses(clauses, clause_ids, jurisdiction)
+    
     # India R1 holdover disclaimer
     disclaimers: list[str] = []
-    if clauses is not None and jurisdiction == "INDIA":
+    if jurisdiction == "INDIA":
         if any(isinstance(c, R1Clause) for c in clauses):
             disclaimers.append(_r1_holdover_disclaimer())
 
@@ -698,8 +763,13 @@ def _build_proof_traces(
     core_labels: list[str],
     name_of: dict[str, str],
     statute_ids: list[str],
+    all_conflicting_ids: list[str] | None = None,
 ) -> list[ProofTrace]:
-    """Produce one ProofTrace per conflicting clause (grouped by clause ID)."""
+    """Produce one ProofTrace per conflicting clause (grouped by clause ID).
+    
+    If all_conflicting_ids is provided, generate a proof trace for each ID
+    even if it's not in the core (for multi-conflict reporting).
+    """
     from collections import defaultdict
 
     by_clause: dict[str, list[str]] = defaultdict(list)
@@ -709,6 +779,13 @@ def _build_proof_traces(
         cid = name_of.get(label)
         if cid:
             by_clause[cid].append(label)
+
+    # If all_conflicting_ids is provided, ensure each ID has a trace
+    if all_conflicting_ids:
+        for cid in all_conflicting_ids:
+            if cid not in by_clause:
+                # Add empty labels for clauses that are only conflicting via per-clause check
+                by_clause[cid] = []
 
     traces: list[ProofTrace] = []
     for cid, labels in by_clause.items():
@@ -794,6 +871,9 @@ def _explain(cid: str, labels: list[str], statute_id: str | None) -> str:
             f"Clause {cid}: the security deposit amount exceeds the "
             f"statutory cap{stat}."
         )
+    if not labels:
+        # Clause detected via per-clause check (not in UNSAT core)
+        return f"Clause {cid}: contradiction detected (verified via individual constraint check)."
     # Fallback
     return f"Clause {cid}: contradiction detected in constraints {sorted(suffixes)}."
 

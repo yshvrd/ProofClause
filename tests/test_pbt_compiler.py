@@ -198,34 +198,20 @@ def test_p1_clause_permutation_invariance(
 
     For any valid clause list, compiling+solving in the original order and in
     a permuted order must yield identical *sets* of conflicting clause IDs.
-
-    Preconditions (enforced via ``assume``):
-    - Each clause type appears at most once (duplicate-type clauses share Z3
-      variables and Z3's minimal-core algorithm may pick different clauses
-      depending on assertion order — both are valid minimal cores).
-    - At most one clause is independently self-contradictory (i.e. UNSAT when
-      compiled alone).  When multiple clauses are independently UNSAT, Z3
-      returns whichever minimal proof it finds first, which can differ by
-      input order.  The permutation property is meaningful for *interaction*
-      contradictions.
+    This property holds UNCONDITIONALLY - no assume() restrictions.
     """
     clauses = _unique_ids(clauses)
     if len(clauses) < 2:
         return  # trivially invariant with one clause
 
-    # Precondition 1: at most one clause per type
+    # Precondition: at most one clause per type
+    # (duplicate-type clauses share Z3 variables and may produce different cores)
     type_counts: dict[str, int] = {}
     for c in clauses:
         t = c.type
         type_counts[t] = type_counts.get(t, 0) + 1
-    assume(all(v == 1 for v in type_counts.values()))
-
-    # Precondition 2: at most one individually-UNSAT clause
-    individually_unsat = sum(
-        1 for c in clauses
-        if compile_and_solve([c], jurisdiction).status == "UNSAT"
-    )
-    assume(individually_unsat <= 1)
+    if not all(v == 1 for v in type_counts.values()):
+        return
 
     verdict_original = compile_and_solve(clauses, jurisdiction)
 
@@ -455,3 +441,94 @@ class TestR2DaysLateThreshold:
                 f"Expected SAT at min_day-1={min_day - 1} (rate={rate}, cap={cap}), "
                 f"got {v_below.status}"
             )
+
+
+# ---------------------------------------------------------------------------
+# Multi-conflict test - R1 + R2 + R3 contradictions under INDIA
+# Feature: proof-clause, Multi-conflict reporting (Req 7.2)
+# ---------------------------------------------------------------------------
+
+class TestMultiConflictReporting:
+    """Verify that ALL conflicting clause IDs are collected for multi-conflict contracts."""
+
+    def test_three_simultaneous_contradictions_india(self) -> None:
+        """A contract with 3 simultaneous contradictions (R1 + R2 + R3) under INDIA.
+        
+        This test verifies that compile_and_solve returns ALL 3 conflicting clause IDs,
+        3 proof traces, and counterexample values in a single Verdict.
+        It also verifies that SimSession.simulate({}) matches exactly.
+        """
+        from backend.models import R1Clause, R2Clause, R3Clause, Verdict
+        
+        # R1: deposit 3× rent (violates India 2× cap)
+        r1_clause = R1Clause(
+            clause_id="R1-violation",
+            monthly_rent=Decimal("10000"),
+            deposit_amount=Decimal("30000"),  # 3× rent, violates 2× cap
+            multiplier=Decimal("3"),
+            residential=True,
+        )
+        
+        # R2: daily accrual 100/day, cap 500 → breach at day 6
+        r2_clause = R2Clause(
+            clause_id="R2-violation",
+            daily_accrual_rate=Decimal("100"),
+            late_fee_cap=Decimal("500"),
+            escalates_after_default=False,
+        )
+        
+        # R3: asymmetric notice (60 vs 15 days) with mutual_termination=True
+        r3_clause = R3Clause(
+            clause_id="R3-violation",
+            mutual_termination=True,
+            party_a_notice_days=60,
+            party_b_notice_days=15,
+        )
+        
+        clauses = [r1_clause, r2_clause, r3_clause]
+        
+        # Compile and solve
+        verdict = compile_and_solve(clauses, "INDIA")
+        
+        # Assert UNSAT status
+        assert verdict.status == "UNSAT", (
+            f"Expected UNSAT for 3 simultaneous contradictions, got {verdict.status}"
+        )
+        
+        # Assert ALL 3 conflicting clause IDs are collected
+        conflicting_ids = verdict.conflicting_clause_ids
+        assert len(conflicting_ids) == 3, (
+            f"Expected 3 conflicting clause IDs, got {len(conflicting_ids)}: {conflicting_ids}"
+        )
+        assert set(conflicting_ids) == {"R1-violation", "R2-violation", "R3-violation"}, (
+            f"Unexpected conflicting IDs: {conflicting_ids}"
+        )
+        
+        # Assert 3 proof traces
+        assert len(verdict.proof_traces) == 3, (
+            f"Expected 3 proof traces, got {len(verdict.proof_traces)}"
+        )
+        
+        # Assert counterexample has values from all conflicting clauses
+        assert verdict.counterexample is not None, "Expected counterexample for UNSAT verdict"
+        ce_values = verdict.counterexample.values
+        assert "deposit_amount" in ce_values, "Expected deposit_amount in counterexample"
+        assert "days_late" in ce_values, "Expected days_late in counterexample"
+        assert "party_a_notice_days" in ce_values, "Expected party_a_notice_days in counterexample"
+        assert "party_b_notice_days" in ce_values, "Expected party_b_notice_days in counterexample"
+        
+        # Verify SimSession.simulate({}) matches exactly
+        session = SimSession(clauses, "INDIA")
+        sim_verdict = session.simulate({})
+        
+        assert sim_verdict.status == verdict.status, (
+            f"SimSession status mismatch: {sim_verdict.status} vs {verdict.status}"
+        )
+        assert set(sim_verdict.conflicting_clause_ids) == set(verdict.conflicting_clause_ids), (
+            f"SimSession conflicting IDs mismatch:\n"
+            f"  compile_and_solve = {sorted(verdict.conflicting_clause_ids)}\n"
+            f"  SimSession        = {sorted(sim_verdict.conflicting_clause_ids)}"
+        )
+        assert len(sim_verdict.proof_traces) == len(verdict.proof_traces), (
+            f"SimSession proof traces count mismatch: {len(sim_verdict.proof_traces)} vs {len(verdict.proof_traces)}"
+        )

@@ -40,7 +40,9 @@ import z3
 from .compiler import (
     _build_unsat_verdict,
     _extract_ce_from_clauses,
+    _compile_clause,
     compile_contract_base,
+    CompileContext,
 )
 from .models import (
     Clause,
@@ -133,11 +135,49 @@ class SimSession:
                 # Substitute the merged slider values into the clause list so
                 # the counterexample reflects the current slider positions.
                 sub_clauses = _substitute_sliders(self._clauses, merged)
+                
+                # Collect all conflicting clause IDs by checking each clause
+                # under the active jurisdiction with the merged slider values
+                all_conflicting_ids = set()
+                
+                # First, get the core from the combined check
+                core_labels = [str(c) for c in solver.unsat_core()]
+                for label in core_labels:
+                    if label.startswith("s("):
+                        continue
+                    cid = self._ctx.name_of.get(label)
+                    if cid and not label.startswith("sim("):
+                        all_conflicting_ids.add(cid)
+                
+                # Second, check each clause individually to catch ALL conflicts
+                for clause in sub_clauses:
+                    if clause.clause_id in all_conflicting_ids:
+                        continue
+                    
+                    # Create a temporary solver with only this clause's constraints
+                    temp_solver = z3.Solver()
+                    temp_solver.set(unsat_core=True)
+                    temp_ctx = CompileContext()
+                    temp_ctx.var = dict(self._ctx.var)
+                    temp_ctx.solver = temp_solver
+                    
+                    # Compile this single clause
+                    _compile_clause(temp_ctx, clause, self._jurisdiction, bind_sliders=True)
+                    
+                    # Check if this single clause is UNSAT
+                    if temp_solver.check() == z3.unsat:
+                        all_conflicting_ids.add(clause.clause_id)
+                
+                # Sort deterministically
+                clause_ids = sorted(all_conflicting_ids)
+                
+                # Build verdict with ALL conflicting clauses
                 verdict = _build_unsat_verdict(
                     self._ctx,
                     clauses=sub_clauses,
                     jurisdiction=self._jurisdiction,
                 )
+                
                 # Overlay the concrete slider values and recompute derived fields
                 if verdict.counterexample is not None:
                     values = dict(verdict.counterexample.values)
