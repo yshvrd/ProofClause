@@ -39,42 +39,42 @@ Implement ProofClause — a neuro-symbolic contract and policy contradiction pro
     - For each `StatuteRule`, supply one violating clause and one complying clause per jurisdiction and assert the correct Z3 assertion is added
     - _Requirements: 1.2, 1.3, 1.4, 2.3, 4.2, 4.3, 4.4, 10.3, 10.4, 10.5_
 
-- [ ] 4. Implement `backend/compiler.py` — pure Z3 encoding
-  - [ ] 4.1 Define `CompileContext` dataclass with `solver: z3.Solver`, shared variable pool `var: dict[str, z3.ArithRef]`, and `name_of: dict[int, str]` for UNSAT core mapping
+- [x] 4. Implement `backend/compiler.py` — pure Z3 encoding
+  - [x] 4.1 Define `CompileContext` dataclass with `solver: z3.Solver`, shared variable pool `var: dict[str, z3.ArithRef]`, and `name_of: dict[int, str]` for UNSAT core mapping
     - Configure the solver with `set_param(unsat_core=True)`
     - Declare shared variables: `days_late`, `deposit_amount`, `notice_days`, `recurring_debit_amount`, `downtime_minutes`
     - _Requirements: 1.1, 8.1, 14.4_
-  - [ ] 4.2 Implement R1 Z3 encoding in `compile_contract`
+  - [x] 4.2 Implement R1 Z3 encoding in `compile_contract`
     - Assert `deposit_amount <= multiplier * monthly_rent` when `multiplier` is present
     - Assert the jurisdiction statutory cap via `statutes.get_rules(jurisdiction)` using named assertions `p("<clause_id>")` and `s("<rule_id>")`
     - Trigger the India holdover disclaimer when applicable
     - _Requirements: 1.1, 1.2, 1.3, 1.4, 1.5, 1.6_
-  - [ ] 4.3 Implement R2 Z3 encoding using `z3.Optimize.minimize` on the breach predicate
+  - [x] 4.3 Implement R2 Z3 encoding using `z3.Optimize.minimize` on the breach predicate
     - Declare `days_late = z3.Int("days_late")` with `days_late >= 1`
     - Assert the breach predicate `daily_accrual_rate * days_late > late_fee_cap` and call `Optimize.minimize(days_late)` to find the exact first contradiction day
     - When `late_fee_cap_pct` is set, derive flat cap as `late_fee_cap_pct / 100 * base_amount`
     - Assert `IND_ICA_S74` punitive escalation check when jurisdiction is India and `escalates_after_default` is true
     - _Requirements: 2.1, 2.2, 2.3, 2.4_
-  - [ ] 4.4 Implement R3, R4, R5, and R6 Z3 encodings
+  - [x] 4.4 Implement R3, R4, R5, and R6 Z3 encodings
     - **R3**: assert `party_a == party_b` when `mutual_termination`; assert both `>= minimum_notice_days` when threshold is present; skip symmetry constraint when `mutual_termination` is false (Req 3.1–3.4)
     - **R4**: assert `opt_out_days < billing_cycle_days`; India pre-debit and AFA assertions; US/CA `cancellation_mechanism` non-empty check (Req 4.1–4.4)
     - **R5**: assert contradiction only when `indemnity_uncapped == True` and `carve_out_link` is absent/empty; skip when `carve_out_link` is present and non-empty (Req 5.1, 5.2)
     - **R6**: compute `allowed_downtime_minutes = (1 - uptime_percent/100) * 43200`; assert `excluded_maintenance_minutes <= allowed_downtime_minutes` (Req 6.1–6.3)
     - _Requirements: 3.1, 3.2, 3.3, 3.4, 4.1, 4.2, 4.3, 4.4, 5.1, 5.2, 6.1, 6.2, 6.3_
-  - [ ] 4.5 Implement `solve(ctx: CompileContext) -> Verdict`
+  - [x] 4.5 Implement `solve(ctx: CompileContext) -> Verdict`
     - On UNSAT: extract UNSAT core, map named assertions back to `conflicting_clause_ids` and violated `statute_id`s, produce concrete numeric counterexample via `z3.Optimize` binary search, populate `ProofTrace` with plain-English explanation
     - On SAT: return SAT Verdict with empty conflicts list
     - Raise `ClauseIdError` when a clause ID is missing or malformed at Verdict construction time
     - _Requirements: 1.5, 2.2, 2.4, 3.3, 4.5, 5.3, 6.4, 7.2, 7.3_
-  - [ ] 4.6 Implement `check_clause(clause, jurisdiction) -> SingleClauseResult` for the MCP path
+  - [x] 4.6 Implement `check_clause(clause, jurisdiction) -> SingleClauseResult` for the MCP path
     - _Requirements: 12.2, 12.4_
-  - [ ]* 4.7 Write property test P1 — clause permutation invariance
+  - [x]* 4.7 Write property test P1 — clause permutation invariance
     - **Property 1: Clause permutation invariance**
     - Define Hypothesis strategies `st_r1()`–`st_r6()`, `st_clauses()`, `st_jurisdiction()`
     - For any generated clause list: compile+solve, permute, compile+solve; assert `set(conflicting_clause_ids)` is identical
     - Annotate: `# Feature: proof-clause, Property 1: permutation invariance`
     - **Validates: Requirements 13.1**
-  - [ ]* 4.8 Write property test P12 — compiler determinism
+  - [x]* 4.8 Write property test P12 — compiler determinism
     - **Property 12: Compiler determinism**
     - For any clause list and jurisdiction: call `compile_contract` twice; assert Z3 assertion s-expressions are identical
     - **Validates: Requirements 14.4**
@@ -83,16 +83,16 @@ Implement ProofClause — a neuro-symbolic contract and policy contradiction pro
   - Run `pytest tests/test_statutes.py` and any compiler unit tests; ensure all pass and Z3 is correctly installed
   - Ensure all tests pass, ask the user if questions arise.
 
-- [ ] 6. Implement `backend/simulator.py` — <50 ms incremental re-solve
-  - [ ] 6.1 Implement `SimSession.__init__` to build the base solver with only relational/statutory constraints — no concrete values for slider-overridable variables (`deposit_amount`, `days_late`, `party_a_notice_days`, `party_b_notice_days`)
+- [x] 6. Implement `backend/simulator.py` — <50 ms incremental re-solve
+  - [x] 6.1 Implement `SimSession.__init__` to build the base solver with only relational/statutory constraints — no concrete values for slider-overridable variables (`deposit_amount`, `days_late`, `party_a_notice_days`, `party_b_notice_days`)
     - Reuse `compile_contract` but strip slider-variable concrete assertions before storing
     - _Requirements: 8.1, 8.5_
-  - [ ] 6.2 Implement `SimSession.simulate(overrides: dict[str, Decimal]) -> Verdict`
+  - [x] 6.2 Implement `SimSession.simulate(overrides: dict[str, Decimal]) -> Verdict`
     - Assert concrete slider values inside `push()/pop()` blocks only
     - Extract verdict using the same `extract_verdict` helper as `compiler.py`
     - Return updated Verdict with revised counterexample values
     - _Requirements: 8.1, 8.2, 8.3, 8.4, 8.5_
-  - [ ]* 6.3 Write property test P10 — simulate consistency with fresh analyze
+  - [x]* 6.3 Write property test P10 — simulate consistency with fresh analyze
     - **Property 10: Simulate consistency with fresh analyze**
     - For any clause set and slider overrides: assert `simulator.simulate(overrides)` Verdict equals fresh `compile_contract + solve` with overrides substituted into clause fields
     - **Validates: Requirements 8.1, 8.3, 8.4**

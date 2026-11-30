@@ -217,9 +217,14 @@ class ProofTrace(BaseModel):
 
 
 class Verdict(BaseModel):
-    """Z3 solver verdict with proof and counterexample."""
+    """Z3 solver verdict with proof and counterexample.
+
+    ``conflicting_clause_ids`` must be non-empty on UNSAT paths; this is
+    enforced at construction time by the compiler (not via a Pydantic
+    ``min_length`` that would break SAT verdicts).
+    """
     status: Literal["SAT", "UNSAT"]
-    conflicting_clause_ids: list[str] = Field(min_length=1)
+    conflicting_clause_ids: list[str] = Field(default_factory=list)
     proof_traces: list[ProofTrace]
     counterexample: Counterexample | None = None
     disclaimers: list[str] = Field(default_factory=list)

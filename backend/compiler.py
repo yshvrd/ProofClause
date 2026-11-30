@@ -1,31 +1,93 @@
-"""Pure Z3 encoding for ProofClause contract clauses."""
+"""Pure Z3 encoding for ProofClause contract clauses.
 
-from dataclasses import dataclass
+Every assertion that needs to appear in an UNSAT core is registered via
+``solver.assert_and_track(expr, label)``.  Plain ``solver.add(expr)`` is
+used only for domain bounds (e.g. ``days_late >= 1``) that do not need
+to surface in UNSAT cores.
+
+Naming convention
+-----------------
+Clause assertions:  ``p(<clause_id>).<suffix>``
+Statute assertions: ``s(<rule_id>)``
+
+Design note — R2 encoding
+--------------------------
+R2 uses a "promise-breach" encoding.  The main solver holds the
+*cap promise* ``rate * days_late <= cap`` as a named tracked assertion.
+For the *static solve* path, ``days_late`` is additionally fixed to the
+minimum contradiction day (computed by pure Python arithmetic equivalent
+to ``floor(cap / rate) + 1``), which makes the promise immediately UNSAT.
+For the *SimSession* path, the base solver keeps ``days_late`` free (only
+the relational constraints stay); the ``simulate(overrides)`` call asserts
+``days_late == d`` inside a ``push()/pop()`` block so the promise flips to
+SAT for ``d < min_day`` and to UNSAT for ``d >= min_day``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Sequence
 
 import z3
 
-from .models import Clause, R1Clause, R2Clause, R3Clause, R4Clause, R5Clause, R6Clause, Jurisdiction, ClauseIdError
+from .models import (
+    Clause,
+    ClauseIdError,
+    Counterexample,
+    Jurisdiction,
+    ProofTrace,
+    R1Clause,
+    R2Clause,
+    R3Clause,
+    R4Clause,
+    R5Clause,
+    R6Clause,
+    Verdict,
+)
 from .statutes import get_rules
+
+# ---------------------------------------------------------------------------
+# CompileContext
+# ---------------------------------------------------------------------------
 
 
 @dataclass
 class CompileContext:
-    """Context for compiling clauses to Z3 assertions."""
-    solver: z3.Solver
-    var: dict[str, z3.ArithRef]
-    name_of: dict[int, str]  # assertion name index → clause_id for UNSAT core mapping
+    """Shared state for a single compile pass.
 
-    def __init__(self):
-        # Configure solver with unsat_core enabled
+    Attributes
+    ----------
+    solver:
+        Z3 Solver configured with ``unsat_core=True``.
+    var:
+        Shared numeric/bool variable pool keyed by logical name.
+    name_of:
+        Maps assertion-label strings → clause IDs (or statute label) for
+        UNSAT core mapping.  Every entry added via ``track()`` or
+        ``track_statute()`` is recorded here.
+    """
+
+    solver: z3.Solver
+    var: dict[str, z3.ExprRef]
+    name_of: dict[str, str]
+
+    def __init__(self) -> None:
         self.solver = z3.Solver()
         self.solver.set(unsat_core=True)
         self.var = {}
         self.name_of = {}
 
-        # Declare shared variables
+        # --- shared numeric variables ----------------------------------------
+        # Slider-overridable fields: declared as free variables here; concrete
+        # values are only asserted via assert_and_track inside compile_clause
+        # (static path) or push/pop (SimSession path).
         self.var["days_late"] = z3.Int("days_late")
         self.var["deposit_amount"] = z3.Real("deposit_amount")
+        self.var["party_a_notice_days"] = z3.Int("party_a_notice_days")
+        self.var["party_b_notice_days"] = z3.Int("party_b_notice_days")
+
+        # Remaining shared variables
         self.var["monthly_rent"] = z3.Real("monthly_rent")
         self.var["notice_days"] = z3.Int("notice_days")
         self.var["pre_debit_notice_hours"] = z3.Int("pre_debit_notice_hours")
@@ -33,187 +95,802 @@ class CompileContext:
         self.var["downtime_minutes"] = z3.Real("downtime_minutes")
         self.var["opt_out_days"] = z3.Int("opt_out_days")
         self.var["billing_cycle_days"] = z3.Int("billing_cycle_days")
-        self.var["cancellation_mechanism"] = z3.String("cancellation_mechanism")
         self.var["aggregate_liability_cap"] = z3.Real("aggregate_liability_cap")
-        self.var["indemnity_uncapped"] = z3.Bool("indemnity_uncapped")
-        self.var["carve_out_link"] = z3.String("carve_out_link")
         self.var["uptime_percent"] = z3.Real("uptime_percent")
         self.var["excluded_maintenance_minutes"] = z3.Real("excluded_maintenance_minutes")
-        self.var["party_a_notice_days"] = z3.Int("party_a_notice_days")
-        self.var["party_b_notice_days"] = z3.Int("party_b_notice_days")
         self.var["minimum_notice_days"] = z3.Int("minimum_notice_days")
         self.var["late_fee_cap"] = z3.Real("late_fee_cap")
         self.var["daily_accrual_rate"] = z3.Real("daily_accrual_rate")
         self.var["escalated_rate"] = z3.Real("escalated_rate")
 
+        # Non-negative domain bound on days_late (not tracked — not in core)
+        self.solver.add(self.var["days_late"] >= 1)
 
-def compile_contract(clauses: Sequence[Clause], jurisdiction: Jurisdiction) -> CompileContext:
-    """Compile a list of clauses into Z3 assertions.
+    # ------------------------------------------------------------------
+    # Convenience helpers
+    # ------------------------------------------------------------------
 
-    Args:
-        clauses: Sequence of validated clause objects
-        jurisdiction: The active jurisdiction for statutory overlays
+    def track(self, expr: z3.BoolRef, label: str, clause_id: str) -> None:
+        """Assert *expr* via assert_and_track and record label → clause_id."""
+        self.solver.assert_and_track(expr, label)
+        self.name_of[label] = clause_id
 
-    Returns:
-        CompileContext with solver populated with assertions
+    def track_statute(self, expr: z3.BoolRef, label: str) -> None:
+        """Assert a statutory expression via assert_and_track."""
+        self.solver.assert_and_track(expr, label)
+        self.name_of[label] = label  # statute labels map to themselves
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def compile_contract(
+    clauses: Sequence[Clause],
+    jurisdiction: Jurisdiction,
+) -> CompileContext:
+    """Translate a list of validated clauses into a Z3 assertion set.
+
+    This is the *static* compile path: slider-overridable variables
+    (``deposit_amount``, ``days_late``, ``party_a_notice_days``,
+    ``party_b_notice_days``) receive their concrete values from the clause
+    fields and are asserted into the solver via ``assert_and_track``.
+
+    Parameters
+    ----------
+    clauses:
+        Validated Pydantic clause objects (R1–R6).
+    jurisdiction:
+        Active statutory overlay.
+
+    Returns
+    -------
+    CompileContext
+        Solver populated with all clause + statutory assertions.
     """
     ctx = CompileContext()
 
-    # Get statutory rules for jurisdiction
-    statutory_rules = get_rules(jurisdiction)
+    # Statutory overlay — asserted first so they appear in cores.
+    # Only the deposit rule matching the R1 clause's residential flag is
+    # applied (a residential clause must not be measured against the
+    # non-residential 6× cap and vice versa).
+    for rule in get_rules(jurisdiction):
+        if _rule_applies(rule.rule_id, clauses):
+            rule.to_z3(ctx)
 
-    # First, add statutory rules
-    for rule in statutory_rules:
-        rule.to_z3(ctx)
-
-    # Then, compile each clause
-    for i, clause in enumerate(clauses):
-        clause_idx = f"clause_{i}"
-        compile_clause(ctx, clause, clause_idx)
+    # Per-clause encodings
+    for clause in clauses:
+        _compile_clause(ctx, clause, jurisdiction, bind_sliders=True)
 
     return ctx
 
 
-def compile_clause(ctx: CompileContext, clause: Clause, clause_idx: str) -> None:
-    """Compile a single clause into Z3 assertions.
+def compile_contract_base(
+    clauses: Sequence[Clause],
+    jurisdiction: Jurisdiction,
+) -> CompileContext:
+    """Build the *base* solver for SimSession — no concrete slider values.
 
-    Args:
-        ctx: The compilation context
-        clause: The clause to compile
-        clause_idx: Index identifier for this clause (used in assertion names)
+    Slider-overridable variables (``deposit_amount``, ``days_late``,
+    ``party_a_notice_days``, ``party_b_notice_days``) are left free; only
+    relational constraints and statutory rules are asserted.  Concrete slider
+    values are added by ``SimSession.simulate`` inside ``push()/pop()`` blocks.
     """
-    clause_id = clause.clause_id
-    name = f"p({clause_id})"
+    ctx = CompileContext()
 
-    # Store mapping from assertion index to clause_id
-    assertion_idx = len(ctx.name_of)
-    ctx.name_of[assertion_idx] = clause_id
+    for rule in get_rules(jurisdiction):
+        if _rule_applies(rule.rule_id, clauses):
+            rule.to_z3(ctx)
 
+    for clause in clauses:
+        _compile_clause(ctx, clause, jurisdiction, bind_sliders=False)
+
+    return ctx
+
+
+def _rule_applies(rule_id: str, clauses: Sequence[Clause]) -> bool:
+    """Decide whether a statutory rule applies to this clause set.
+
+    Deposit-cap rules are selected by the (first) R1 clause's residential
+    flag; without an R1 clause no deposit rule is meaningful.
+    """
+    deposit_rules = {
+        "IND_MTA_RES_DEPOSIT",
+        "IND_MTA_NONRES_DEPOSIT",
+        "US_CA_CIV_RES_DEPOSIT",
+    }
+    if rule_id not in deposit_rules:
+        return True
+
+    r1 = next((c for c in clauses if isinstance(c, R1Clause)), None)
+    if r1 is None:
+        return False
+    if rule_id == "IND_MTA_RES_DEPOSIT":
+        return r1.residential
+    if rule_id == "IND_MTA_NONRES_DEPOSIT":
+        return not r1.residential
+    if rule_id == "US_CA_CIV_RES_DEPOSIT":
+        return r1.residential
+    return True
+
+
+def solve(ctx: CompileContext) -> Verdict:
+    """Run the solver and return a SAT or UNSAT Verdict (without clause context).
+
+    Use ``compile_and_solve`` instead when you have the original clause list,
+    as it produces richer counterexample values.
+    """
+    result = ctx.solver.check()
+
+    if result == z3.sat:
+        return Verdict(
+            status="SAT",
+            conflicting_clause_ids=[],
+            proof_traces=[],
+            counterexample=None,
+            disclaimers=[],
+        )
+    if result == z3.unsat:
+        return _build_unsat_verdict(ctx, clauses=None, jurisdiction=None)
+
+    raise RuntimeError(f"Z3 returned unknown: {ctx.solver.reason_unknown()}")
+
+
+def compile_and_solve(
+    clauses: Sequence[Clause],
+    jurisdiction: Jurisdiction,
+) -> Verdict:
+    """Compile and solve, returning a Verdict with full counterexample data.
+
+    Primary entry point used by analyzer.py, the simulator, and the MCP server.
+    """
+    ctx = compile_contract(clauses, jurisdiction)
+    result = ctx.solver.check()
+
+    if result == z3.sat:
+        return Verdict(
+            status="SAT",
+            conflicting_clause_ids=[],
+            proof_traces=[],
+            counterexample=None,
+            disclaimers=[],
+        )
+    if result == z3.unsat:
+        return _build_unsat_verdict(ctx, clauses=list(clauses), jurisdiction=jurisdiction)
+
+    raise RuntimeError(f"Z3 returned unknown: {ctx.solver.reason_unknown()}")
+
+
+def check_clause(clause: Clause, jurisdiction: Jurisdiction) -> dict:
+    """Check a single clause for contradictions + statute compliance.
+
+    Used by the MCP ``check_statutory_compliance`` tool.
+
+    Returns a dict with keys:
+        clause_id, status, proof_traces, counterexample, disclaimers
+    """
+    verdict = compile_and_solve([clause], jurisdiction)
+    return {
+        "clause_id": clause.clause_id,
+        "status": verdict.status,
+        "proof_traces": [t.model_dump() for t in verdict.proof_traces],
+        "counterexample": verdict.counterexample.model_dump() if verdict.counterexample else None,
+        "disclaimers": verdict.disclaimers,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Internal: per-clause compilation
+# ---------------------------------------------------------------------------
+
+
+def _compile_clause(
+    ctx: CompileContext,
+    clause: Clause,
+    jurisdiction: Jurisdiction,
+    bind_sliders: bool,
+) -> None:
+    """Dispatch to the appropriate R*-encoder.
+
+    Parameters
+    ----------
+    bind_sliders:
+        When ``True`` (static path) slider-overridable variables are
+        bound to their clause-field values.  When ``False`` (SimSession
+        base path) those bindings are skipped.
+    """
     if isinstance(clause, R1Clause):
-        compile_r1(ctx, clause, clause_idx, name)
+        _compile_r1(ctx, clause, jurisdiction, bind_sliders)
     elif isinstance(clause, R2Clause):
-        compile_r2(ctx, clause, clause_idx, name)
+        _compile_r2(ctx, clause, jurisdiction, bind_sliders)
     elif isinstance(clause, R3Clause):
-        compile_r3(ctx, clause, clause_idx, name)
+        _compile_r3(ctx, clause, bind_sliders)
     elif isinstance(clause, R4Clause):
-        compile_r4(ctx, clause, clause_idx, name)
+        _compile_r4(ctx, clause, jurisdiction)
     elif isinstance(clause, R5Clause):
-        compile_r5(ctx, clause, clause_idx, name)
+        _compile_r5(ctx, clause)
     elif isinstance(clause, R6Clause):
-        compile_r6(ctx, clause, clause_idx, name)
+        _compile_r6(ctx, clause)
     else:
         raise ValueError(f"Unknown clause type: {type(clause)}")
 
 
-def compile_r1(ctx: CompileContext, clause: R1Clause, clause_idx: str, name: str) -> None:
-    """Compile R1 (Security Deposit Cap) clause."""
-    # Map clause fields to variables
+# ------------------------------------------------------------------
+# R1 — Security Deposit Cap
+# ------------------------------------------------------------------
+
+
+def _compile_r1(
+    ctx: CompileContext,
+    clause: R1Clause,
+    jurisdiction: Jurisdiction,
+    bind_sliders: bool,
+) -> None:
+    """Encode R1 (Security Deposit Cap).
+
+    Assertions:
+    - ``p(<id>).deposit``: deposit_amount == clause value  (slider-overridable)
+    - ``p(<id>).rent``:    monthly_rent == clause value
+    - ``p(<id>).contract_cap``: deposit <= multiplier * rent  (if multiplier set)
+
+    Statutory cap is enforced by statutes.py rules already in the solver.
+    """
+    cid = clause.clause_id
+    p = f"p({cid})"
+
     deposit_var = ctx.var["deposit_amount"]
     rent_var = ctx.var["monthly_rent"]
-    ctx.solver.add(deposit_var == float(clause.deposit_amount), f"{name}.deposit")
-    ctx.solver.add(rent_var == float(clause.monthly_rent), f"{name}.rent")
 
-    # Contract-claimed multiplier (if present)
+    if bind_sliders:
+        ctx.track(deposit_var == _rv(clause.deposit_amount), f"{p}.deposit", cid)
+    ctx.track(rent_var == _rv(clause.monthly_rent), f"{p}.rent", cid)
+
+    # Contractual multiplier cap (if present)
     if clause.multiplier is not None:
-        multiplier_var = ctx.var.get("multiplier")
-        if multiplier_var is not None:
-            ctx.solver.add(multiplier_var == float(clause.multiplier), f"{name}.multiplier")
+        ctx.track(
+            deposit_var <= _rv(clause.multiplier) * rent_var,
+            f"{p}.contract_cap",
+            cid,
+        )
 
-    # Statutory cap is added via statutory rules in compile_contract
+
+# ------------------------------------------------------------------
+# R2 — Late Fee Cap vs. Daily Accrual
+# ------------------------------------------------------------------
 
 
-def compile_r2(ctx: CompileContext, clause: R2Clause, clause_idx: str, name: str) -> None:
-    """Compile R2 (Late Fee Cap vs. Daily Accrual) clause."""
-    # Map clause fields to variables
-    ctx.solver.add(ctx.var["daily_accrual_rate"] == float(clause.daily_accrual_rate), f"{name}.daily_accrual_rate")
+def _compile_r2(
+    ctx: CompileContext,
+    clause: R2Clause,
+    jurisdiction: Jurisdiction,
+    bind_sliders: bool,
+) -> None:
+    """Encode R2 using a promise-breach approach.
 
+    Base assertions (always added):
+    - ``p(<id>).daily_accrual_rate``: rate == value
+    - ``p(<id>).late_fee_cap``: cap == value
+    - ``p(<id>).cap_promise``: rate * days_late <= cap
+      (the contractual guarantee that the cap holds for the actual lateness)
+
+    Static-only assertions (when bind_sliders=True):
+    - ``p(<id>).days_late``: days_late == min_day
+      (the minimum day at which the breach occurs, computed via Python)
+      Combined with cap_promise this yields UNSAT when rate > 0.
+
+    SimSession base path (bind_sliders=False):
+    ``days_late`` is left free; the promise is satisfiable for small d.
+    ``simulate(overrides={days_late: d})`` pushes ``days_late == d``;
+    the promise flips to UNSAT for d >= min_day.
+    """
+    cid = clause.clause_id
+    p = f"p({cid})"
+
+    # Resolve flat cap
     if clause.late_fee_cap is not None:
-        ctx.solver.add(ctx.var["late_fee_cap"] == float(clause.late_fee_cap), f"{name}.late_fee_cap")
+        cap_decimal = clause.late_fee_cap
     elif clause.late_fee_cap_pct is not None and clause.base_amount is not None:
-        # Derive flat cap from percentage
-        cap_value = float(clause.late_fee_cap_pct / 100 * clause.base_amount)
-        ctx.solver.add(ctx.var["late_fee_cap"] == cap_value, f"{name}.late_fee_cap_pct_derived")
-
-    # Escalation check for India jurisdiction
-    if clause.escalates_after_default and clause.escalated_rate is not None:
-        ctx.solver.add(ctx.var["escalated_rate"] == float(clause.escalated_rate), f"{name}.escalated_rate")
-
-
-def compile_r3(ctx: CompileContext, clause: R3Clause, clause_idx: str, name: str) -> None:
-    """Compile R3 (Termination Notice Asymmetry) clause."""
-    # Map clause fields to variables
-    ctx.solver.add(ctx.var["party_a_notice_days"] == clause.party_a_notice_days, f"{name}.party_a")
-    ctx.solver.add(ctx.var["party_b_notice_days"] == clause.party_b_notice_days, f"{name}.party_b")
-
-    # Minimum notice days (if present)
-    if clause.minimum_notice_days is not None:
-        ctx.solver.add(ctx.var["minimum_notice_days"] == clause.minimum_notice_days, f"{name}.min_notice")
-
-    # Symmetry constraint (if mutual_termination)
-    if clause.mutual_termination:
-        ctx.solver.add(
-            ctx.var["party_a_notice_days"] == ctx.var["party_b_notice_days"],
-            f"{name}.symmetry"
-        )
-
-
-def compile_r4(ctx: CompileContext, clause: R4Clause, clause_idx: str, name: str) -> None:
-    """Compile R4 (Auto-Renewal and Pre-Debit) clause."""
-    # Map clause fields to variables
-    ctx.solver.add(ctx.var["opt_out_days"] == clause.opt_out_days, f"{name}.opt_out")
-    ctx.solver.add(ctx.var["billing_cycle_days"] == clause.billing_cycle_days, f"{name}.billing_cycle")
-
-    # Opt-out window must be less than billing cycle
-    ctx.solver.add(
-        ctx.var["opt_out_days"] < ctx.var["billing_cycle_days"],
-        f"{name}.opt_out_window"
-    )
-
-    if clause.pre_debit_notice_hours is not None:
-        ctx.solver.add(
-            ctx.var["pre_debit_notice_hours"] == clause.pre_debit_notice_hours,
-            f"{name}.pre_debit_hours"
-        )
-
-    if clause.recurring_debit_amount is not None:
-        ctx.solver.add(
-            ctx.var["recurring_debit_amount"] == float(clause.recurring_debit_amount),
-            f"{name}.recurring_debit"
-        )
-
-    if clause.cancellation_mechanism is not None:
-        ctx.solver.add(
-            ctx.var["cancellation_mechanism"] == clause.cancellation_mechanism,
-            f"{name}.cancellation"
-        )
-
-
-def compile_r5(ctx: CompileContext, clause: R5Clause, clause_idx: str, name: str) -> None:
-    """Compile R5 (Liability Cap vs. Uncapped Indemnity) clause."""
-    # Map clause fields to variables
-    ctx.solver.add(ctx.var["aggregate_liability_cap"] == float(clause.aggregate_liability_cap), f"{name}.liability_cap")
-
-    # Indemnity uncapped flag
-    if clause.indemnity_uncapped:
-        ctx.solver.add(z3.BoolVal(True), f"{name}.indemnity_uncapped")
+        cap_decimal = clause.late_fee_cap_pct / Decimal("100") * clause.base_amount
     else:
-        ctx.solver.add(z3.BoolVal(False), f"{name}.indemnity_uncapped")
+        # Nothing to encode
+        return
 
-    # Carve-out link (if present and non-empty, no contradiction is asserted)
-    if clause.carve_out_link is not None and clause.carve_out_link.strip():
-        # Carve-out present - SAT for R5 alone
-        ctx.solver.add(z3.BoolVal(True), f"{name}.carve_out_present")
+    rate = clause.daily_accrual_rate
 
+    # Always assert the concrete rate and cap values
+    ctx.track(_rv(rate) == ctx.var["daily_accrual_rate"], f"{p}.daily_accrual_rate", cid)
+    ctx.track(_rv(cap_decimal) == ctx.var["late_fee_cap"], f"{p}.late_fee_cap", cid)
 
-def compile_r6(ctx: CompileContext, clause: R6Clause, clause_idx: str, name: str) -> None:
-    """Compile R6 (SLA Uptime vs. Excluded Maintenance) clause."""
-    # Map clause fields to variables
-    ctx.solver.add(ctx.var["uptime_percent"] == float(clause.uptime_percent), f"{name}.uptime")
-    ctx.solver.add(ctx.var["excluded_maintenance_minutes"] == float(clause.excluded_maintenance_minutes), f"{name}.excluded_maint")
+    if rate <= Decimal("0"):
+        # Zero/negative accrual: cap_promise is trivially satisfiable. SAT.
+        return
 
-    # Compute allowed downtime: (1 - uptime/100) * 43200
-    allowed_downtime = (1 - ctx.var["uptime_percent"] / 100) * 43200
-    ctx.solver.add(
-        ctx.var["excluded_maintenance_minutes"] <= allowed_downtime,
-        f"{name}.downtime_budget"
+    days_late_var = ctx.var["days_late"]
+
+    # Cap promise: rate * days_late <= cap  (the contractual guarantee)
+    ctx.track(
+        ctx.var["daily_accrual_rate"] * days_late_var <= ctx.var["late_fee_cap"],
+        f"{p}.cap_promise",
+        cid,
     )
+
+    if bind_sliders:
+        # Minimum day at which breach first occurs:
+        # rate * d > cap  ⟺  d > cap/rate  ⟺  d = floor(cap/rate) + 1
+        if cap_decimal <= Decimal("0"):
+            min_day = 1
+        else:
+            min_day = int(cap_decimal / rate) + 1
+
+        # Bind days_late to min_day — combined with cap_promise this yields UNSAT
+        ctx.track(
+            days_late_var == z3.IntVal(min_day),
+            f"{p}.days_late",
+            cid,
+        )
+
+    # India ICA §74 punitive escalation (Req 2.3)
+    if jurisdiction == "INDIA" and clause.escalates_after_default:
+        _compile_r2_ica74(ctx, clause, cid)
+
+
+def _compile_r2_ica74(
+    ctx: CompileContext,
+    clause: R2Clause,
+    cid: str,
+) -> None:
+    """Assert ICA §74 punitive escalation check.
+
+    ICA §74 restricts liquidated damages to actual compensation.  We model
+    "punitive" as ``escalated_rate > 2 * daily_accrual_rate``.
+    """
+    if clause.escalated_rate is None:
+        return
+    p = f"p({cid})"
+    ctx.track(
+        _rv(clause.escalated_rate) <= z3.RealVal("2") * _rv(clause.daily_accrual_rate),
+        f"{p}.ica74_non_punitive",
+        cid,
+    )
+
+
+# ------------------------------------------------------------------
+# R3 — Termination Notice Asymmetry
+# ------------------------------------------------------------------
+
+
+def _compile_r3(
+    ctx: CompileContext,
+    clause: R3Clause,
+    bind_sliders: bool,
+) -> None:
+    """Encode R3 (Termination Notice Asymmetry).
+
+    Assertions:
+    - ``p(<id>).party_a``: party_a_notice_days == value  (slider-overridable)
+    - ``p(<id>).party_b``: party_b_notice_days == value  (slider-overridable)
+    - ``p(<id>).symmetry``:  party_a_var == party_b_var   (iff mutual_termination=True)
+      Uses the **shared variables** so SimSession slider overrides work.
+    - ``p(<id>).party_a_min`` / ``party_b_min``: var >= minimum_notice_days
+      (regardless of mutuality per Req 3.4)
+    """
+    cid = clause.clause_id
+    p = f"p({cid})"
+    pa_var = ctx.var["party_a_notice_days"]
+    pb_var = ctx.var["party_b_notice_days"]
+
+    if bind_sliders:
+        ctx.track(pa_var == z3.IntVal(clause.party_a_notice_days), f"{p}.party_a", cid)
+        ctx.track(pb_var == z3.IntVal(clause.party_b_notice_days), f"{p}.party_b", cid)
+
+    # Symmetry constraint only when mutual_termination=True (Req 3.1 / 3.4)
+    # Uses shared variables so slider overrides can toggle SAT/UNSAT.
+    if clause.mutual_termination:
+        ctx.track(pa_var == pb_var, f"{p}.symmetry", cid)
+
+    # Minimum-notice threshold regardless of mutuality (Req 3.2 / 3.4)
+    if clause.minimum_notice_days is not None:
+        mn = z3.IntVal(clause.minimum_notice_days)
+        ctx.track(pa_var >= mn, f"{p}.party_a_min", cid)
+        ctx.track(pb_var >= mn, f"{p}.party_b_min", cid)
+
+
+# ------------------------------------------------------------------
+# R4 — Auto-Renewal and Pre-Debit
+# ------------------------------------------------------------------
+
+
+def _compile_r4(
+    ctx: CompileContext,
+    clause: R4Clause,
+    jurisdiction: Jurisdiction,
+) -> None:
+    """Encode R4 (Auto-Renewal and Pre-Debit).
+
+    Assertions:
+    - Concrete opt_out_days and billing_cycle_days values.
+    - ``p(<id>).opt_out_window``: opt_out < billing_cycle  (Req 4.1)
+    - India: pre_debit_notice_hours concrete value (statutory rule adds >= 24)
+    - India: AFA contradiction when debit > ₹15k and afa_enabled=False  (Req 4.3)
+    - US/CA: cancellation_mechanism contradiction when absent/empty  (Req 4.4)
+
+    Note: R4 slider-overridable variables are opt_out_days and billing_cycle_days;
+    these are concrete contract fields (not user-adjustable sliders in the UI),
+    so they are always bound.
+    """
+    cid = clause.clause_id
+    p = f"p({cid})"
+    opt = clause.opt_out_days
+    billing = clause.billing_cycle_days
+
+    ctx.track(ctx.var["opt_out_days"] == z3.IntVal(opt), f"{p}.opt_out", cid)
+    ctx.track(ctx.var["billing_cycle_days"] == z3.IntVal(billing), f"{p}.billing_cycle", cid)
+
+    # Impossible window: opt_out must be strictly < billing_cycle (Req 4.1)
+    ctx.track(
+        z3.IntVal(opt) < z3.IntVal(billing),
+        f"{p}.opt_out_window",
+        cid,
+    )
+
+    # India RBI pre-debit notice (Req 4.2) — statutory rule IND_RBI_PREDEBIT_24H
+    # adds the >= 24 assertion; here we bind the concrete value from the clause.
+    if jurisdiction == "INDIA" and clause.pre_debit_notice_hours is not None:
+        ctx.track(
+            ctx.var["pre_debit_notice_hours"] == z3.IntVal(clause.pre_debit_notice_hours),
+            f"{p}.pre_debit_hours",
+            cid,
+        )
+
+    # India RBI AFA ₹15,000 (Req 4.3)
+    if jurisdiction == "INDIA" and clause.recurring_debit_amount is not None:
+        ctx.track(
+            ctx.var["recurring_debit_amount"] == _rv(clause.recurring_debit_amount),
+            f"{p}.recurring_debit",
+            cid,
+        )
+        if clause.recurring_debit_amount > Decimal("15000") and not clause.afa_enabled:
+            ctx.track(z3.BoolVal(False), f"{p}.afa_required", cid)
+
+    # US/CA FTC negative-option (Req 4.4)
+    if jurisdiction == "US_CA":
+        mech = clause.cancellation_mechanism
+        if not mech or not mech.strip():
+            ctx.track(z3.BoolVal(False), f"{p}.cancellation_required", cid)
+
+
+# ------------------------------------------------------------------
+# R5 — Liability Cap vs. Uncapped Indemnity
+# ------------------------------------------------------------------
+
+
+def _compile_r5(ctx: CompileContext, clause: R5Clause) -> None:
+    """Encode R5 (Liability Cap vs. Uncapped Indemnity).
+
+    Contradiction is asserted iff:
+      - ``indemnity_uncapped == True``, AND
+      - ``carve_out_link`` is absent or empty.
+
+    When a valid carve-out link is present, the R5 constraint is SAT (Req 5.2).
+    """
+    cid = clause.clause_id
+    p = f"p({cid})"
+
+    if clause.indemnity_uncapped and not (
+        clause.carve_out_link and clause.carve_out_link.strip()
+    ):
+        # Uncapped indemnity with an aggregate cap is a logical contradiction.
+        # We model it by directly asserting False under a named label.
+        ctx.track(z3.BoolVal(False), f"{p}.indemnity_vs_cap", cid)
+    # else: carve-out present → no contradiction, R5 is SAT.
+
+
+# ------------------------------------------------------------------
+# R6 — SLA Uptime vs. Excluded Maintenance
+# ------------------------------------------------------------------
+
+
+def _compile_r6(ctx: CompileContext, clause: R6Clause) -> None:
+    """Encode R6 (SLA Uptime vs. Excluded Maintenance).
+
+    allowed_downtime_minutes = (1 - uptime_percent/100) * 43200  (Req 6.1)
+    Contradiction: excluded_maintenance_minutes > allowed_downtime_minutes  (Req 6.3)
+    """
+    cid = clause.clause_id
+    p = f"p({cid})"
+    uptime = clause.uptime_percent
+    excluded = clause.excluded_maintenance_minutes
+
+    ctx.track(ctx.var["uptime_percent"] == _rv(uptime), f"{p}.uptime", cid)
+    ctx.track(
+        ctx.var["excluded_maintenance_minutes"] == _rv(excluded),
+        f"{p}.excluded_maint",
+        cid,
+    )
+
+    # Exact rational computation of allowed downtime (Req 6.1)
+    allowed = (Decimal("1") - uptime / Decimal("100")) * Decimal("43200")
+
+    # Constraint: excluded <= allowed  (Req 6.2 / 6.3)
+    ctx.track(
+        _rv(excluded) <= _rv(allowed),
+        f"{p}.downtime_budget",
+        cid,
+    )
+
+
+# ---------------------------------------------------------------------------
+# UNSAT Verdict construction
+# ---------------------------------------------------------------------------
+
+
+def _build_unsat_verdict(
+    ctx: CompileContext,
+    clauses: list[Clause] | None,
+    jurisdiction: Jurisdiction | None,
+) -> Verdict:
+    """Extract the UNSAT core and build a Verdict with traces + counterexample."""
+    core_labels = [str(c) for c in ctx.solver.unsat_core()]
+
+    # Identify clause IDs and statute IDs from the core
+    clause_ids: list[str] = []
+    statute_ids: list[str] = []
+    seen_cids: set[str] = set()
+
+    for label in core_labels:
+        if label.startswith("s("):
+            if label not in statute_ids:
+                statute_ids.append(label)
+        else:
+            cid = ctx.name_of.get(label)
+            # Exclude SimSession slider override labels (e.g. "sim(days_late)")
+            if cid and cid not in seen_cids and not label.startswith("sim("):
+                clause_ids.append(cid)
+                seen_cids.add(cid)
+
+    # Fail-fast: every clause ID must be non-empty (Req 1.5)
+    for cid in clause_ids:
+        if not cid or not cid.strip():
+            raise ClauseIdError(
+                field="conflicting_clause_ids",
+                expected="non-empty clause ID string",
+                received=repr(cid),
+            )
+
+    # Build plain-English proof traces
+    proof_traces = _build_proof_traces(core_labels, ctx.name_of, statute_ids)
+
+    # Build counterexample
+    if clauses is not None and jurisdiction is not None:
+        counterexample = _extract_ce_from_clauses(clauses, clause_ids, jurisdiction)
+    else:
+        counterexample = None
+
+    # India R1 holdover disclaimer
+    disclaimers: list[str] = []
+    if clauses is not None and jurisdiction == "INDIA":
+        if any(isinstance(c, R1Clause) for c in clauses):
+            disclaimers.append(_r1_holdover_disclaimer())
+
+    return Verdict(
+        status="UNSAT",
+        conflicting_clause_ids=clause_ids,
+        proof_traces=proof_traces,
+        counterexample=counterexample,
+        disclaimers=disclaimers,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Proof trace generation
+# ---------------------------------------------------------------------------
+
+
+def _r1_holdover_disclaimer() -> str:
+    return (
+        "Note: Tenancy is a state subject in India. The Model Tenancy Act 2021 "
+        "applies only where enacted by the respective state legislature."
+    )
+
+
+def _build_proof_traces(
+    core_labels: list[str],
+    name_of: dict[str, str],
+    statute_ids: list[str],
+) -> list[ProofTrace]:
+    """Produce one ProofTrace per conflicting clause (grouped by clause ID)."""
+    from collections import defaultdict
+
+    by_clause: dict[str, list[str]] = defaultdict(list)
+    for label in core_labels:
+        if label.startswith("s("):
+            continue
+        cid = name_of.get(label)
+        if cid:
+            by_clause[cid].append(label)
+
+    traces: list[ProofTrace] = []
+    for cid, labels in by_clause.items():
+        stat_id = statute_ids[0] if statute_ids else None
+        explanation = _explain(cid, labels, stat_id)
+        traces.append(
+            ProofTrace(
+                clause_ids=[cid],
+                statute_id=stat_id,
+                explanation=explanation,
+            )
+        )
+
+    # Statute-only violations (no clause labels in core)
+    if not traces and statute_ids:
+        for stat_id in statute_ids:
+            traces.append(
+                ProofTrace(
+                    clause_ids=[],
+                    statute_id=stat_id,
+                    explanation=f"Statutory rule {stat_id} is violated.",
+                )
+            )
+
+    return traces
+
+
+def _explain(cid: str, labels: list[str], statute_id: str | None) -> str:
+    """Generate a plain-English explanation from assertion label suffixes."""
+    suffixes = {lbl.split(".", 1)[1] if "." in lbl else lbl for lbl in labels}
+
+    if "symmetry" in suffixes:
+        return (
+            f"Clause {cid}: mutual termination is claimed but "
+            "party A and party B have unequal notice periods (asymmetry)."
+        )
+    if "party_a_min" in suffixes or "party_b_min" in suffixes:
+        return (
+            f"Clause {cid}: one or both parties' notice period falls below "
+            "the contractual minimum threshold (sub-minimum notice)."
+        )
+    if "cap_promise" in suffixes or "breach_predicate" in suffixes:
+        return (
+            f"Clause {cid}: the daily accrual rate multiplied by the minimum "
+            "contradiction day exceeds the late-fee cap. The cap is irrecoverably "
+            "breached before the accrual period ends."
+        )
+    if "ica74_non_punitive" in suffixes:
+        return (
+            f"Clause {cid}: the escalated late-fee rate after default is "
+            "potentially punitive and may be void under Indian Contract Act 1872 §74."
+        )
+    if "opt_out_window" in suffixes:
+        return (
+            f"Clause {cid}: the opt-out window ({cid}) equals or exceeds the "
+            "billing cycle, making cancellation before auto-renewal impossible."
+        )
+    if "afa_required" in suffixes:
+        return (
+            f"Clause {cid}: recurring debit amount exceeds ₹15,000 but "
+            "Additional Factor of Authentication (AFA) is not enabled, "
+            "violating RBI E-mandate Framework 2026."
+        )
+    if "cancellation_required" in suffixes:
+        return (
+            f"Clause {cid}: auto-renewal clause lacks a cancellation mechanism, "
+            "violating FTC negative-option rules."
+        )
+    if "indemnity_vs_cap" in suffixes:
+        return (
+            f"Clause {cid}: an uncapped indemnification obligation directly "
+            "contradicts the aggregate liability cap in the absence of a "
+            "named carve-out."
+        )
+    if "downtime_budget" in suffixes:
+        return (
+            f"Clause {cid}: the excluded maintenance window exceeds the "
+            "downtime budget implied by the headline SLA uptime percentage."
+        )
+    if "deposit" in suffixes or "contract_cap" in suffixes:
+        stat = f" ({statute_id})" if statute_id else ""
+        return (
+            f"Clause {cid}: the security deposit amount exceeds the "
+            f"statutory cap{stat}."
+        )
+    # Fallback
+    return f"Clause {cid}: contradiction detected in constraints {sorted(suffixes)}."
+
+
+# ---------------------------------------------------------------------------
+# Counterexample extraction from clause fields
+# ---------------------------------------------------------------------------
+
+
+def _extract_ce_from_clauses(
+    clauses: Sequence[Clause],
+    conflict_ids: list[str],
+    jurisdiction: Jurisdiction,
+) -> Counterexample | None:
+    """Build a concrete counterexample from the original clause field values."""
+    values: dict[str, Decimal] = {}
+    clause_map = {c.clause_id: c for c in clauses}
+
+    for cid in conflict_ids:
+        clause = clause_map.get(cid)
+        if clause is None:
+            continue
+
+        if isinstance(clause, R1Clause):
+            values["deposit_amount"] = clause.deposit_amount
+            values["monthly_rent"] = clause.monthly_rent
+            stat_cap = _r1_statutory_multiplier(clause, jurisdiction)
+            if stat_cap is not None:
+                cap_amount = stat_cap * clause.monthly_rent
+                values["statutory_cap"] = cap_amount
+                excess = clause.deposit_amount - cap_amount
+                if excess > 0:
+                    values["excess_deposit"] = excess
+
+        elif isinstance(clause, R2Clause):
+            rate = clause.daily_accrual_rate
+            # Resolve cap
+            if clause.late_fee_cap is not None:
+                cap = clause.late_fee_cap
+            elif clause.late_fee_cap_pct is not None and clause.base_amount is not None:
+                cap = clause.late_fee_cap_pct / Decimal("100") * clause.base_amount
+            else:
+                continue
+            values["daily_accrual_rate"] = rate
+            values["late_fee_cap"] = cap
+            if rate > Decimal("0"):
+                min_day = 1 if cap <= Decimal("0") else int(cap / rate) + 1
+                values["days_late"] = Decimal(str(min_day))
+                overcharge = rate * Decimal(str(min_day)) - cap
+                values["overcharge"] = overcharge
+
+        elif isinstance(clause, R3Clause):
+            values["party_a_notice_days"] = Decimal(str(clause.party_a_notice_days))
+            values["party_b_notice_days"] = Decimal(str(clause.party_b_notice_days))
+            if clause.minimum_notice_days is not None:
+                values["minimum_notice_days"] = Decimal(str(clause.minimum_notice_days))
+
+        elif isinstance(clause, R4Clause):
+            values["opt_out_days"] = Decimal(str(clause.opt_out_days))
+            values["billing_cycle_days"] = Decimal(str(clause.billing_cycle_days))
+            if clause.pre_debit_notice_hours is not None:
+                values["pre_debit_notice_hours"] = Decimal(str(clause.pre_debit_notice_hours))
+            if clause.recurring_debit_amount is not None:
+                values["recurring_debit_amount"] = clause.recurring_debit_amount
+
+        elif isinstance(clause, R5Clause):
+            values["aggregate_liability_cap"] = clause.aggregate_liability_cap
+            values["indemnity_uncapped"] = Decimal("1") if clause.indemnity_uncapped else Decimal("0")
+
+        elif isinstance(clause, R6Clause):
+            uptime = clause.uptime_percent
+            excluded = clause.excluded_maintenance_minutes
+            allowed = (Decimal("1") - uptime / Decimal("100")) * Decimal("43200")
+            values["uptime_percent"] = uptime
+            values["excluded_maintenance_minutes"] = excluded
+            values["allowed_downtime_minutes"] = allowed
+            overage = excluded - allowed
+            if overage > 0:
+                values["overage_minutes"] = overage
+
+    return Counterexample(values=values) if values else None
+
+
+def _r1_statutory_multiplier(clause: R1Clause, jurisdiction: Jurisdiction) -> Decimal | None:
+    """Return the statutory multiplier k for the given R1 clause + jurisdiction."""
+    if jurisdiction == "INDIA":
+        return Decimal("2") if clause.residential else Decimal("6")
+    if jurisdiction == "US_CA" and clause.residential:
+        return Decimal("1")
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Utility
+# ---------------------------------------------------------------------------
+
+
+def _rv(value: Decimal | int | float) -> z3.RatNumRef:
+    """Convert a Decimal (or numeric) to an exact Z3 rational constant."""
+    return z3.RealVal(str(value))
