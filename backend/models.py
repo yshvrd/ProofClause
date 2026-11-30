@@ -12,8 +12,15 @@ Jurisdiction = Literal["INDIA", "US_CA", "INTERNAL"]
 
 class BaseClause(BaseModel):
     """Base clause model with common fields."""
-    clause_id: str
+    clause_id: str = Field(..., min_length=1)
     quote_span: tuple[int, int] | None = None
+
+    @field_validator("clause_id")
+    @classmethod
+    def clause_id_must_be_non_empty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("clause_id must be non-empty")
+        return v
 
 
 class R1Clause(BaseClause):

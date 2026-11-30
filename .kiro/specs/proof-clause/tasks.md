@@ -157,40 +157,40 @@ Implement ProofClause — a neuro-symbolic contract and policy contradiction pro
   - Run `pytest tests/` and confirm all example-based and property-based tests pass with zero external network calls
   - Ensure all tests pass, ask the user if questions arise.
 
-- [ ] 12. Write remaining PBT properties in `tests/test_pbt_compiler.py`
-  - [ ] 12.1 Write property test P2 — UNSAT counterexample witnesses numeric falsification
+- [x] 12. Write remaining PBT properties in `tests/test_pbt_compiler.py`
+  - [x] 12.1 Write property test P2 — UNSAT counterexample witnesses numeric falsification
     - **Property 2: UNSAT counterexample witnesses numeric falsification**
     - For any UNSAT Verdict: substitute counterexample values back into the encoded Z3 formula via a `z3.Solver` re-check on the negated bound; assert at least one constraint is numerically falsified
     - **Validates: Requirements 1.5, 2.2, 2.4, 3.3, 4.5, 5.3, 6.4, 13.2**
-  - [ ] 12.2 Write property test P3 — bound relaxation restores SAT
+  - [x] 12.2 Write property test P3 — bound relaxation restores SAT
     - **Property 3: Bound relaxation restores SAT**
     - For any UNSAT Verdict on a single-conflict clause set: relax the most-binding field to the exact satisfying boundary (R2: `late_fee_cap = daily_accrual_rate * min_days_late`; R1: `deposit_amount = k * monthly_rent`; R6: `excluded_maintenance_minutes = allowed_downtime_minutes`); re-compile and re-solve; assert SAT
     - **Validates: Requirements 2.2, 13.3**
-  - [ ] 12.3 Write property test P5 — jurisdiction overlay completeness and exclusivity
+  - [x] 12.3 Write property test P5 — jurisdiction overlay completeness and exclusivity
     - **Property 5: Jurisdiction overlay completeness and exclusivity**
     - For any clause type and jurisdiction: assert the assertion set contains exactly the statutory rules for that jurisdiction and no cross-jurisdiction assertions
     - **Validates: Requirements 1.2, 1.3, 1.4, 2.3, 4.2, 4.3, 4.4, 10.3, 10.4, 10.5**
-  - [ ] 12.4 Write property tests P6–P9 — per-clause encoding invariants
+  - [x] 12.4 Write property tests P6–P9 — per-clause encoding invariants
     - **Property 6**: R2 `days_late` minimality — the reported minimum is the smallest positive integer `d` such that `daily_accrual_rate * d > late_fee_cap`; **Validates: Requirements 2.2**
     - **Property 7**: R3 violation-kind accuracy — UNSAT proof trace identifies *asymmetry* iff `mutual_termination == True ∧ party_a ≠ party_b`; *sub-minimum* iff any party is below threshold; **Validates: Requirements 3.3**
     - **Property 8**: R5 carve-out SAT invariant — when `carve_out_link` is present and non-empty the R5 constraint alone always yields SAT; **Validates: Requirements 5.2**
     - **Property 9**: R6 downtime budget formula consistency — UNSAT/SAT result agrees with `excluded > (1 − uptime/100) × 43200`; counterexample overage equals the difference; **Validates: Requirements 6.1, 6.2, 6.3, 6.4**
     - _Requirements: 2.2, 3.3, 5.2, 6.1, 6.2, 6.3, 6.4, 13.4_
-  - [ ]* 12.5 Write property test P11 — MCP tool equivalence (skeleton, completed after MCP task)
+  - [x]* 12.5 Write property test P11 — MCP tool equivalence (skeleton, completed after MCP task)
     - **Property 11: MCP tool equivalence**
     - For any clause list and jurisdiction: assert `verify_contract_clauses` Verdict equals `compile_contract + solve` Verdict
     - **Validates: Requirements 12.1, 12.3**
 
-- [ ] 13. Implement `mcp_server/server.py` — local Python MCP server
-  - [ ] 13.1 Implement the `verify_contract_clauses(clauses: list[Clause], jurisdiction: Jurisdiction) -> Verdict` MCP tool
+- [x] 13. Implement `mcp_server/server.py` — local Python MCP server
+  - [x] 13.1 Implement the `verify_contract_clauses(clauses: list[Clause], jurisdiction: Jurisdiction) -> Verdict` MCP tool
     - Import and delegate directly to `backend.compiler.compile_contract` + `solve` — no Z3 encoding duplication
     - _Requirements: 12.1, 12.3_
-  - [ ] 13.2 Implement the `check_statutory_compliance(clause: Clause, jurisdiction: Jurisdiction) -> list[ComplianceResult]` MCP tool
+  - [x] 13.2 Implement the `check_statutory_compliance(clause: Clause, jurisdiction: Jurisdiction) -> list[ComplianceResult]` MCP tool
     - Delegate to `backend.compiler.check_clause`; return `{rule_id, violated, field_value, threshold, citation}` per applicable rule
     - _Requirements: 12.2, 12.4_
-  - [ ] 13.3 Wire the MCP server to run as a local process with no external network dependencies; add `mcp_server/pyproject.toml` or `requirements.txt` if needed
+  - [x] 13.3 Wire the MCP server to run as a local process with no external network dependencies; add `mcp_server/pyproject.toml` or `requirements.txt` if needed
     - _Requirements: 12.5_
-  - [ ]* 13.4 Complete `tests/test_pbt_compiler.py` P11 — MCP tool equivalence
+  - [x]* 13.4 Complete `tests/test_pbt_compiler.py` P11 — MCP tool equivalence
     - Run `verify_contract_clauses` via the MCP server and assert Verdict equals the FastAPI path for the same input
     - _Requirements: 12.1, 12.3_
 
