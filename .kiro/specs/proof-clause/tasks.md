@@ -6,7 +6,7 @@ Implement ProofClause — a neuro-symbolic contract and policy contradiction pro
 
 ## Tasks
 
-- [ ] 1. Scaffold project structure and install dependencies
+- [x] 1. Scaffold project structure and install dependencies
   - Create the top-level directory layout: `backend/`, `frontend/`, `mcp_server/`, `tests/`
   - Add `backend/pyproject.toml` (or `requirements.txt`) pinning `fastapi`, `uvicorn`, `pydantic>=2`, `z3-solver`, `pytest`, `hypothesis`, `httpx`
   - Add `frontend/package.json` with `vite`, `react`, `react-dom`, `typescript`, `@types/react`, `@types/react-dom`
@@ -14,28 +14,28 @@ Implement ProofClause — a neuro-symbolic contract and policy contradiction pro
   - Create placeholder `__init__.py` files so all `backend/` modules are importable
   - _Requirements: 7.5, 13.5_
 
-- [ ] 2. Implement `backend/models.py` — Pydantic v2 schemas
-  - [ ] 2.1 Define `ClauseType`, `Jurisdiction`, `BaseClause` and all six typed clause models (`R1Clause`–`R6Clause`) with discriminator `type` field, including `R4Clause.afa_enabled` and `R2Clause.base_amount`
+- [x] 2. Implement `backend/models.py` — Pydantic v2 schemas
+  - [x] 2.1 Define `ClauseType`, `Jurisdiction`, `BaseClause` and all six typed clause models (`R1Clause`–`R6Clause`) with discriminator `type` field, including `R4Clause.afa_enabled` and `R2Clause.base_amount`
     - Enforce per-type field validators: `uptime_percent` in [0, 100], `billing_cycle_days >= 1`, non-empty `clause_id`
     - Use `Annotated[R1Clause | … | R6Clause, Field(discriminator="type")]` for the `Clause` union
     - _Requirements: 1.7, 2.5, 3.5, 4.6, 5.4, 6.5, 14.1, 14.3_
-  - [ ] 2.2 Define `Counterexample`, `ProofTrace`, and `Verdict` models
+  - [x] 2.2 Define `Counterexample`, `ProofTrace`, and `Verdict` models
     - `Verdict.session_id: str | None = None`
     - `Verdict.conflicting_clause_ids` with `min_length=1` guard on UNSAT paths
     - _Requirements: 1.5, 7.2, 7.3_
-  - [ ]* 2.3 Write unit tests for schema validation round-trip
+  - [x]* 2.3 Write unit tests for schema validation round-trip
     - Serialize each `R*Clause` to JSON and deserialize through the `Clause` discriminated union; assert equality
     - Assert `ValidationError` is raised for missing required fields, wrong types, and out-of-range values
     - _Requirements: 1.7, 2.5, 3.5, 4.6, 5.4, 6.5, 14.1, 14.2, 14.3_
 
-- [ ] 3. Implement `backend/statutes.py` — jurisdiction statutory overlays
-  - [ ] 3.1 Define the `StatuteRule` frozen dataclass with `rule_id`, `jurisdiction`, `citation`, and `to_z3(ctx)` method
+- [x] 3. Implement `backend/statutes.py` — jurisdiction statutory overlays
+  - [x] 3.1 Define the `StatuteRule` frozen dataclass with `rule_id`, `jurisdiction`, `citation`, and `to_z3(ctx)` method
     - Implement all eight named rules: `IND_MTA_RES_DEPOSIT`, `IND_MTA_NONRES_DEPOSIT`, `IND_MTA_HOLDOVER_2X/_4X`, `IND_ICA_S74`, `IND_RBI_PREDEBIT_24H`, `IND_RBI_AFA_15K`, `US_CA_CIV_RES_DEPOSIT`, `US_FTC_NEGOPT`
     - `INTERNAL` maps to an empty overlay — no statutory assertions
     - _Requirements: 1.2, 1.3, 1.4, 2.3, 4.2, 4.3, 4.4, 10.3, 10.4, 10.5, 10.6_
-  - [ ] 3.2 Expose a `get_rules(jurisdiction: Jurisdiction) -> list[StatuteRule]` helper used by `compiler.py` and the MCP server
+  - [x] 3.2 Expose a `get_rules(jurisdiction: Jurisdiction) -> list[StatuteRule]` helper used by `compiler.py` and the MCP server
     - _Requirements: 10.3, 10.4, 10.5_
-  - [ ]* 3.3 Write `tests/test_statutes.py` — example-based statute rule tests
+  - [x]* 3.3 Write `tests/test_statutes.py` — example-based statute rule tests
     - For each `StatuteRule`, supply one violating clause and one complying clause per jurisdiction and assert the correct Z3 assertion is added
     - _Requirements: 1.2, 1.3, 1.4, 2.3, 4.2, 4.3, 4.4, 10.3, 10.4, 10.5_
 
