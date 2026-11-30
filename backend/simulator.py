@@ -73,6 +73,7 @@ class SimSession:
     ) -> None:
         self._clauses = list(clauses)
         self._jurisdiction = jurisdiction
+        self.session_id: str | None = None  # Populated by analyzer
         # Build the base context — no concrete slider values asserted.
         self._ctx = compile_contract_base(clauses, jurisdiction)
         # Slider defaults derived from the original clause fields, so that
@@ -250,12 +251,16 @@ def _substitute_sliders(
     for clause in clauses:
         updates: dict = {}
         if isinstance(clause, R1Clause) and "deposit_amount" in merged:
-            updates["deposit_amount"] = merged["deposit_amount"]
+            # Ensure we pass Decimal, not float
+            updates["deposit_amount"] = Decimal(str(merged["deposit_amount"]))
         elif isinstance(clause, R3Clause):
             if "party_a_notice_days" in merged:
-                updates["party_a_notice_days"] = int(merged["party_a_notice_days"])
+                # Convert Decimal to int safely
+                dec_val = merged["party_a_notice_days"]
+                updates["party_a_notice_days"] = int(dec_val)
             if "party_b_notice_days" in merged:
-                updates["party_b_notice_days"] = int(merged["party_b_notice_days"])
+                dec_val = merged["party_b_notice_days"]
+                updates["party_b_notice_days"] = int(dec_val)
         result.append(clause.model_copy(update=updates) if updates else clause)
     return result
 

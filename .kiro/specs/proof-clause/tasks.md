@@ -97,53 +97,53 @@ Implement ProofClause — a neuro-symbolic contract and policy contradiction pro
     - For any clause set and slider overrides: assert `simulator.simulate(overrides)` Verdict equals fresh `compile_contract + solve` with overrides substituted into clause fields
     - **Validates: Requirements 8.1, 8.3, 8.4**
 
-- [ ] 7. Implement `backend/presets.py` — three cached preset contracts
-  - [ ] 7.1 Define three preset JSON constants: `indian_residential_lease` (R1 + R3 + R2, India), `saas_cloud_sla` (R6 + R5 + R4, India/US_CA), `asymmetric_employment_offer` (R3 + R5 + R2, India/US_CA)
+- [x] 7. Implement `backend/presets.py` — three cached preset contracts
+  - [x] 7.1 Define three preset JSON constants: `indian_residential_lease` (R1 + R3 + R2, India), `saas_cloud_sla` (R6 + R5 + R4, India/US_CA), `asymmetric_employment_offer` (R3 + R5 + R2, India/US_CA)
     - Each preset: `{"id", "name", "jurisdiction", "currency", "text", "clauses"}` where `clauses` is pre-validated typed JSON
     - _Requirements: 9.1, 9.2, 9.4_
-  - [ ] 7.2 Implement `load_preset(preset_id: str) -> PresetContract` that parses cached JSON through the `Clause` discriminated union — zero LLM calls
+  - [x] 7.2 Implement `load_preset(preset_id: str) -> PresetContract` that parses cached JSON through the `Clause` discriminated union — zero LLM calls
     - _Requirements: 9.2, 9.3, 9.4, 14.5_
-  - [ ] 7.3 Verify each preset produces an UNSAT Verdict when compiled (the design intends each to demonstrate a contradiction)
+  - [x] 7.3 Verify each preset produces an UNSAT Verdict when compiled (the design intends each to demonstrate a contradiction)
     - Add a `tests/test_presets_determinism.py` asserting identical Verdict on repeated preset loads
     - _Requirements: 9.4_
 
-- [ ] 8. Implement `backend/extractor.py` — LLM adapter with Pydantic validation firewall
-  - [ ] 8.1 Implement `async extract_clauses(text: str, jurisdiction: Jurisdiction) -> list[Clause]`
+- [x] 8. Implement `backend/extractor.py` — LLM adapter with Pydantic validation firewall
+  - [x] 8.1 Implement `async extract_clauses(text: str, jurisdiction: Jurisdiction) -> list[Clause]`
     - Build a schema-constrained prompt embedding all six typed clause schemas plus verbatim quote-span instructions
     - Parse LLM JSON response clause-by-clause through the `Clause` discriminated union
     - Return `ExtractionError(field, expected, received)` on validation failure — never invoke the compiler
     - _Requirements: 14.1, 14.2, 14.3_
-  - [ ] 8.2 Short-circuit to `presets.load_preset` when the request names a preset (skip LLM entirely)
+  - [x] 8.2 Short-circuit to `presets.load_preset` when the request names a preset (skip LLM entirely)
     - _Requirements: 14.5, 9.2_
-  - [ ]* 8.3 Write property test P4 — schema validation round-trip
+  - [x]* 8.3 Write property test P4 — schema validation round-trip
     - **Property 4: Schema validation round-trip**
     - For any Pydantic-generated valid R1–R6 clause: serialize to JSON and deserialize; assert equality
     - For any payload violating the clause schema: assert `ValidationError` raised and compiler not invoked
     - **Validates: Requirements 1.7, 2.5, 3.5, 4.6, 5.4, 6.5, 14.1, 14.2, 14.3**
 
-- [ ] 9. Implement `backend/analyzer.py` — orchestration layer
-  - [ ] 9.1 Implement `analyze(request: AnalyzeRequest) -> Verdict`
+- [x] 9. Implement `backend/analyzer.py` — orchestration layer
+  - [x] 9.1 Implement `analyze(request: AnalyzeRequest) -> Verdict`
     - Route to `extractor.extract_clauses` (text path), `presets.load_preset` (preset path), or use provided clauses directly
     - Call `compiler.compile_contract` → `compiler.solve` → build Verdict
     - Validate every clause ID against the input clause set before constructing Verdict; raise `ClauseIdError` on mismatch
     - Assign `Verdict.session_id` from a newly created `SimSession` stored in the app-level session cache
     - _Requirements: 1.5, 7.1, 7.2, 7.3, 9.2, 9.5_
-  - [ ] 9.2 Implement `simulate(request: SimulateRequest) -> Verdict`
+  - [x] 9.2 Implement `simulate(request: SimulateRequest) -> Verdict`
     - Look up `SimSession` by `session_id`; return HTTP 404 with `session_expired` when not found
     - Delegate to `SimSession.simulate(overrides)` and return updated Verdict
     - _Requirements: 8.1, 8.2, 8.3, 8.4_
 
-- [ ] 10. Implement `backend/main.py` — FastAPI application
-  - [ ] 10.1 Wire `GET /api/presets`, `POST /api/analyze`, and `POST /api/simulate` endpoints
+- [x] 10. Implement `backend/main.py` — FastAPI application
+  - [x] 10.1 Wire `GET /api/presets`, `POST /api/analyze`, and `POST /api/simulate` endpoints
     - `AnalyzeRequest` requires exactly one of `clauses`, `text`, or `preset_id` plus `jurisdiction`
     - Use FastAPI's discriminated-union validation so unknown clause types are rejected 422 before the analyzer runs
     - Return 404 `{"detail": "session_expired"}` when `session_id` is not in the session cache
     - _Requirements: 7.1, 7.4, 8.1, 9.1_
-  - [ ] 10.2 Implement in-memory LRU session cache (cap ≈ 32 sessions) for `SimSession` objects keyed by `(clause_set_hash, jurisdiction)`
+  - [x] 10.2 Implement in-memory LRU session cache (cap ≈ 32 sessions) for `SimSession` objects keyed by `(clause_set_hash, jurisdiction)`
     - _Requirements: 8.1_
-  - [ ] 10.3 Add server-side latency guard: measure `time.perf_counter` around each `simulate` call; log a warning when it exceeds 50 ms
+  - [x] 10.3 Add server-side latency guard: measure `time.perf_counter` around each `simulate` call; log a warning when it exceeds 50 ms
     - _Requirements: 8.2_
-  - [ ]* 10.4 Write `tests/test_api.py` — example-based API integration tests
+  - [x]* 10.4 Write `tests/test_api.py` — example-based API integration tests
     - 422 on unknown clause type (Req 7.4)
     - SAT Verdict on a clean clause set (Req 7.3)
     - UNSAT Verdict with proof traces and counterexamples (Req 7.2)
@@ -153,7 +153,7 @@ Implement ProofClause — a neuro-symbolic contract and policy contradiction pro
     - 100 sequential `/api/simulate` calls each under 50 ms server-side (Req 8.2)
     - _Requirements: 7.2, 7.3, 7.4, 7.5, 8.2, 9.3, 9.4_
 
-- [ ] 11. Checkpoint — full backend test suite passes
+- [x] 11. Checkpoint — full backend test suite passes
   - Run `pytest tests/` and confirm all example-based and property-based tests pass with zero external network calls
   - Ensure all tests pass, ask the user if questions arise.
 
