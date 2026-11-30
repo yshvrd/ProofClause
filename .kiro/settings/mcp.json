@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "proofclause": {
+      "command": "${workspaceFolder}/.venv/bin/python",
+      "args": ["-m", "mcp_server.server"],
+      "env": {
+        "PYTHONPATH": "${workspaceFolder}"
+      },
+      "disabled": false,
+      "autoApprove": [
+        "verify_contract_clauses",
+        "check_statutory_compliance"
+      ]
+    }
+  }
+}
