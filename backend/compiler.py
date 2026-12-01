@@ -393,7 +393,14 @@ def _compile_r2(
     elif clause.late_fee_cap_pct is not None and clause.base_amount is not None:
         cap_decimal = clause.late_fee_cap_pct / Decimal("100") * clause.base_amount
     else:
-        # Nothing to encode
+        # Unbounded penalty case: no cap specified.
+        # Under INDIA jurisdiction, positive open-ended daily penalties violate ICA §74.
+        if jurisdiction == "INDIA" and clause.daily_accrual_rate > Decimal("0"):
+            ctx.track(
+                _rv(clause.daily_accrual_rate) <= z3.RealVal("0"),
+                f"{p}.ica74_unbounded",
+                cid,
+            )
         return
 
     rate = clause.daily_accrual_rate
@@ -808,8 +815,13 @@ def _statute_id_for(clause: Clause, jurisdiction: Jurisdiction | None) -> str | 
         if jurisdiction == "US_CA":
             return "US_CA_CIV_RES_DEPOSIT" if clause.residential else None
     if isinstance(clause, R2Clause):
-        if jurisdiction == "INDIA" and clause.escalates_after_default:
-            return "IND_ICA_S74"
+        if jurisdiction == "INDIA":
+            if clause.escalates_after_default:
+                return "IND_ICA_S74"
+            if clause.late_fee_cap is None and not (
+                clause.late_fee_cap_pct is not None and clause.base_amount is not None
+            ):
+                return "IND_ICA_S74"
     if isinstance(clause, R4Clause):
         if jurisdiction == "INDIA":
             return "IND_RBI_PREDEBIT_24H"
@@ -906,7 +918,7 @@ def _build_proof_traces(
 
         stat_id = _find_statute_id_for_clause(effective_labels, name_of, statute_ids, clauses, cid, jurisdiction)
         clause_obj = clause_map.get(cid)
-        explanation = _explain_rich(cid, effective_labels, stat_id, clause_obj, merged)
+        explanation = _explain_rich(cid, effective_labels, stat_id, clause_obj, merged, jurisdiction)
         traces.append(
             ProofTrace(
                 clause_ids=[cid],
@@ -935,6 +947,7 @@ def _explain_rich(
     statute_id: str | None,
     clause: "Clause | None",
     merged: "dict[str, Decimal] | None",
+    jurisdiction: "Jurisdiction | None" = None,
 ) -> str:
     """Generate a numbers-first plain-English explanation.
 
@@ -942,6 +955,8 @@ def _explain_rich(
     label-suffix analysis for clauses not in the original list.
     """
     suffixes = {lbl.split(".", 1)[1] if "." in lbl else lbl for lbl in labels}
+
+    sym = "$" if jurisdiction == "US_CA" else "₹"
 
     # --- R1: Security Deposit Cap ----------------------------------------
     if isinstance(clause, R1Clause):
@@ -962,14 +977,14 @@ def _explain_rich(
             k = clause.multiplier
             stat_label = "contractual multiplier cap"
         else:
-            return f"Clause {cid}: security deposit ₹{dep:,.0f} exceeds the allowed cap."
+            return f"Clause {cid}: security deposit {sym}{dep:,.0f} exceeds the allowed cap."
 
         cap = k * rent
         excess = dep - cap
         return (
-            f"Clause {cid}: security deposit ₹{dep:,.0f} exceeds the "
-            f"{k:g}× monthly rent cap of ₹{cap:,.0f} under {stat_label} "
-            f"(excess: ₹{excess:,.0f})."
+            f"Clause {cid}: security deposit {sym}{dep:,.0f} exceeds the "
+            f"{k:g}× monthly rent cap of {sym}{cap:,.0f} under {stat_label} "
+            f"(excess: {sym}{excess:,.0f})."
         )
 
     # --- R2: Late Fee Cap vs Daily Accrual --------------------------------
@@ -980,23 +995,30 @@ def _explain_rich(
         elif clause.late_fee_cap_pct is not None and clause.base_amount is not None:
             cap = clause.late_fee_cap_pct / Decimal("100") * clause.base_amount
         else:
-            cap = Decimal("0")
+            cap = None
 
         if "ica74_non_punitive" in suffixes:
             esc = clause.escalated_rate or Decimal("0")
             return (
-                f"Clause {cid}: escalated rate ₹{esc:,.2f}/day after default is "
-                f"more than 2× the base rate ₹{rate:,.2f}/day — potentially punitive "
+                f"Clause {cid}: escalated rate {sym}{esc:,.2f}/day after default is "
+                f"more than 2× the base rate {sym}{rate:,.2f}/day — potentially punitive "
                 f"under Indian Contract Act 1872 §74 (IND_ICA_S74)."
+            )
+
+        if cap is None:
+            # Unbounded penalty: no cap specified
+            return (
+                f"Clause {cid}: open-ended daily penalty of {sym}{rate:,.2f}/day has no upper cap — "
+                f"violates Indian Contract Act §74 reasonableness limits (IND_ICA_S74)."
             )
 
         if rate > Decimal("0") and cap >= Decimal("0"):
             min_day = 1 if cap <= Decimal("0") else int(cap / rate) + 1
             overcharge = rate * Decimal(str(min_day)) - cap
             return (
-                f"Clause {cid}: daily accrual ₹{rate:,.2f}/day × {min_day} days = "
-                f"₹{rate * Decimal(str(min_day)):,.2f} exceeds the late-fee cap "
-                f"₹{cap:,.2f} — first breach on day {min_day}, overcharge ₹{overcharge:,.2f}."
+                f"Clause {cid}: daily accrual {sym}{rate:,.2f}/day × {min_day} days = "
+                f"{sym}{rate * Decimal(str(min_day)):,.2f} exceeds the late-fee cap "
+                f"{sym}{cap:,.2f} — first breach on day {min_day}, overcharge {sym}{overcharge:,.2f}."
             )
         return f"Clause {cid}: late-fee accrual rate contradicts the cap."
 
@@ -1051,7 +1073,7 @@ def _explain_rich(
         cap = clause.aggregate_liability_cap
         return (
             f"Clause {cid}: uncapped indemnification obligation contradicts the "
-            f"aggregate liability cap of ₹{cap:,.0f} — no carve-out link present."
+            f"aggregate liability cap of {sym}{cap:,.0f} — no carve-out link present."
         )
 
     # --- R6: SLA Uptime vs Excluded Maintenance --------------------------
@@ -1078,7 +1100,7 @@ def _explain_rich(
     if "opt_out_window" in suffixes:
         return f"Clause {cid}: opt-out window equals or exceeds the billing cycle."
     if "afa_required" in suffixes:
-        return f"Clause {cid}: recurring debit > ₹15,000 without AFA (RBI E-mandate 2026)."
+        return f"Clause {cid}: recurring debit > {sym}15,000 without AFA (RBI E-mandate 2026)."
     if "cancellation_required" in suffixes:
         return f"Clause {cid}: auto-renewal lacks a cancellation mechanism (FTC negative-option)."
     if "indemnity_vs_cap" in suffixes:
@@ -1132,6 +1154,8 @@ def _extract_ce_from_clauses(
             elif clause.late_fee_cap_pct is not None and clause.base_amount is not None:
                 cap = clause.late_fee_cap_pct / Decimal("100") * clause.base_amount
             else:
+                if jurisdiction == "INDIA" and rate > Decimal("0"):
+                    values["daily_accrual_rate"] = rate
                 continue
             values["daily_accrual_rate"] = rate
             values["late_fee_cap"] = cap

@@ -93,9 +93,12 @@ function baselineValueForClause(
   if (!c) return null;
   if (c.type === 'R1') return fmtMoney(Number(c.deposit_amount), currency);
   if (c.type === 'R2') {
-    let cap = Number(c.late_fee_cap || 0);
-    if (!cap && c.late_fee_cap_pct && c.base_amount) {
+    let cap: number | null = c.late_fee_cap !== null ? Number(c.late_fee_cap) : null;
+    if (cap === null && c.late_fee_cap_pct && c.base_amount) {
       cap = (Number(c.late_fee_cap_pct) / 100) * Number(c.base_amount);
+    }
+    if (cap === null) {
+      return `${fmtMoney(Number(c.daily_accrual_rate), currency)}/day (no cap)`;
     }
     return `${fmtMoney(Number(c.daily_accrual_rate), currency)}/day cap ${fmtMoney(cap, currency)}`;
   }

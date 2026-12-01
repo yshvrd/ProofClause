@@ -37,6 +37,42 @@ from .models import (
 
 
 # ------------------------------------------------------------------
+# Quote span helper
+# ------------------------------------------------------------------
+
+
+def _span(text: str, needle: str) -> tuple[int, int]:
+    """Find exact full-sentence/clause substring and return (start, end) indices.
+
+    Raises ValueError if needle is not found or if it slices mid-word.
+    """
+    start = text.find(needle)
+    if start == -1:
+        raise ValueError(f"quote needle not found in text: {needle!r}")
+
+    end = start + len(needle)
+
+    # Validate: must not slice mid-word at boundaries
+    # Check character before start (if any)
+    if start > 0:
+        prev_char = text[start - 1]
+        if prev_char.isalnum():
+            raise ValueError(
+                f"quote {needle!r} starts mid-word at position {start-1}: {text[max(0, start-10):start+10]!r}"
+            )
+
+    # Check character at end (if any)
+    if end < len(text):
+        next_char = text[end]
+        if next_char.isalnum():
+            raise ValueError(
+                f"quote {needle!r} ends mid-word at position {end}: {text[end:min(len(text), end+10)]!r}"
+            )
+
+    return (start, end)
+
+
+# ------------------------------------------------------------------
 # Preset 1: Indian Residential Lease
 # ------------------------------------------------------------------
 # Jurisdiction: INDIA
@@ -72,7 +108,7 @@ INDIAN_RESIDENTIAL_LEASE_CLAUSES: list[Clause] = [
         deposit_amount=Decimal("600000"),
         multiplier=Decimal("3"),
         residential=True,
-        quote_span=(160, 236),  # "Rupees Six Hundred Thousand only (₹600,000)"
+        quote_span=_span(INDIAN_RESIDENTIAL_LEASE_TEXT, "Rupees Six Hundred Thousand only\n(₹600,000)"),
     ),
     R2Clause(
         clause_id="R2-lease-late-fee",
@@ -80,7 +116,7 @@ INDIAN_RESIDENTIAL_LEASE_CLAUSES: list[Clause] = [
         daily_accrual_rate=Decimal("166.67"),
         escalates_after_default=False,
         base_amount=Decimal("200000"),
-        quote_span=(385, 488),  # "Rupees Five Thousand (₹5,000) per month"
+        quote_span=_span(INDIAN_RESIDENTIAL_LEASE_TEXT, "Rupees Five Thousand (₹5,000) per month"),
     ),
     R3Clause(
         clause_id="R3-lease-notice",
@@ -88,7 +124,7 @@ INDIAN_RESIDENTIAL_LEASE_CLAUSES: list[Clause] = [
         party_a_notice_days=60,
         party_b_notice_days=15,
         minimum_notice_days=None,
-        quote_span=(647, 755),  # "sixty (60) days' written notice"
+        quote_span=_span(INDIAN_RESIDENTIAL_LEASE_TEXT, "Either party may terminate this Agreement upon sixty (60) days' written notice"),
     ),
 ]
 
@@ -128,14 +164,14 @@ SaaS_CLOUD_SLA_CLAUSES: list[Clause] = [
         clause_id="R6-sla-uptime",
         uptime_percent=Decimal("99.9"),
         excluded_maintenance_minutes=Decimal("100"),
-        quote_span=(206, 232),  # "minimum monthly uptime of 99.9%"
+        quote_span=_span(SaaS_CLOUD_SLA_TEXT, "minimum monthly uptime of 99.9%"),
     ),
     R5Clause(
         clause_id="R5-indemnity-uncapped",
         aggregate_liability_cap=Decimal("100000"),
         indemnity_uncapped=True,
         carve_out_link=None,
-        quote_span=(435, 512),  # "total liability under this Agreement shall not"
+        quote_span=_span(SaaS_CLOUD_SLA_TEXT, "total liability under this Agreement shall not\nexceed One Hundred Thousand Dollars"),
     ),
     R4Clause(
         clause_id="R4-auto-renewal",
@@ -145,7 +181,7 @@ SaaS_CLOUD_SLA_CLAUSES: list[Clause] = [
         recurring_debit_amount=None,
         afa_enabled=False,
         cancellation_mechanism="",
-        quote_span=(695, 755),  # "thirty (30) days prior"
+        quote_span=_span(SaaS_CLOUD_SLA_TEXT, "written notice of non-renewal at least thirty (30) days prior"),
     ),
 ]
 
@@ -164,7 +200,7 @@ We are pleased to offer you the position of Senior Software Engineer at
 TechCorp India Private Limited.
 
 3. TERMINATION
-Either party may terminate this employment agreement by providing written
+Either party may mutually terminate this employment agreement by providing written
 notice. You (the Employee) must provide sixty (60) days' written notice
 of resignation. TechCorp (the Employer) reserves the right to terminate
 your employment with only fifteen (15) days' written notice.
@@ -186,26 +222,26 @@ of Rupees Eight Hundred (₹800) per day of delay.
 ASYMMETRIC_EMPLOYMENT_OFFER_CLAUSES: list[Clause] = [
     R3Clause(
         clause_id="R3-employment-notice",
-        mutual_termination=False,
+        mutual_termination=True,
         party_a_notice_days=60,
         party_b_notice_days=15,
         minimum_notice_days=None,
-        quote_span=(290, 360),  # "sixty (60) days' written notice"
+        quote_span=_span(ASYMMETRIC_EMPLOYMENT_OFFER_TEXT, "Either party may mutually terminate this employment agreement by providing written\nnotice"),
     ),
     R5Clause(
         clause_id="R5-indemnity-cap",
         aggregate_liability_cap=Decimal("500000"),
         indemnity_uncapped=True,
         carve_out_link=None,
-        quote_span=(552, 603),  # "total liability for any claim shall not"
+        quote_span=_span(ASYMMETRIC_EMPLOYMENT_OFFER_TEXT, "your total liability for any claim shall not\nexceed Rupees Five Hundred Thousand"),
     ),
     R2Clause(
         clause_id="R2-late-payment",
-        late_fee_cap=Decimal("800"),
+        late_fee_cap=None,
         daily_accrual_rate=Decimal("800"),
         escalates_after_default=False,
         base_amount=Decimal("250000"),
-        quote_span=(770, 820),  # "Rupees Eight Hundred (₹800) per day"
+        quote_span=_span(ASYMMETRIC_EMPLOYMENT_OFFER_TEXT, "Late payments shall incur a fee\nof Rupees Eight Hundred (₹800) per day of delay"),
     ),
 ]
 

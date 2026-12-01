@@ -77,11 +77,12 @@ def st_r1() -> st.SearchStrategy[R1Clause]:
 
 
 def st_r2() -> st.SearchStrategy[R2Clause]:
-    # Build only clauses with a flat late_fee_cap so the encoding is fully determined
+    # Build clauses with either a flat late_fee_cap OR no cap (unbounded penalty)
+    cap_or_none = st.one_of(_pos_money, st.none())
     return st.builds(
         R2Clause,
         clause_id=_clause_id.map(lambda s: f"R2-{s}"),
-        late_fee_cap=_pos_money,
+        late_fee_cap=cap_or_none,
         late_fee_cap_pct=st.none(),
         base_amount=st.none(),
         daily_accrual_rate=_pos_rate,
@@ -315,6 +316,9 @@ def test_p2_unsat_counterexample_numeric_falsification(
             elif clause.late_fee_cap_pct is not None and clause.base_amount is not None:
                 cap = clause.late_fee_cap_pct / Decimal("100") * clause.base_amount
             else:
+                if jurisdiction == "INDIA" and rate > Decimal("0"):
+                    falsified = True
+                    break
                 continue
             days = ce_values.get("days_late")
             if days is not None and rate > Decimal("0"):

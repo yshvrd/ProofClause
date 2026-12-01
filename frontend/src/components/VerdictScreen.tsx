@@ -144,6 +144,7 @@ interface ClauseCardProps {
   jurisdiction: Jurisdiction;
   currency: 'INR' | 'USD';
   sliders: SliderState;
+  verdict: Verdict | null;
   onSlide: (overrides: Partial<SliderState>) => void;
 }
 
@@ -157,40 +158,48 @@ const ClauseProofCard: React.FC<ClauseCardProps> = ({
   jurisdiction,
   currency,
   sliders,
+  verdict,
   onSlide,
 }) => {
+  const cxValues = verdict?.counterexample?.values ?? {};
   const title = clauseTitle(clauseId);
   const variant = isConflict ? 'violation' : 'verified';
 
-  // Build equation string from real clause fields + current slider values
+  // Build equation string from counterexample values + current slider values
   const equation = useMemo(() => {
     if (!clause) return null;
     if (clause.type === 'R1') {
       const rent = Number(clause.monthly_rent);
       const multiplier = clause.residential ? (jurisdiction === 'INDIA' ? 2 : 1) : (jurisdiction === 'INDIA' ? 6 : 1);
       const cap = rent * multiplier;
-      const dep = sliders.deposit_amount;
+      const dep = cxValues['deposit_amount'] !== undefined ? Number(cxValues['deposit_amount']) : sliders.deposit_amount;
       const op = dep > cap ? '>' : '≤';
       const verdict = dep > cap ? 'UNSAT' : 'SAT';
       return `${fmtMoney(dep, currency)} ${op} ${fmtMoney(cap, currency)} cap → ${verdict}`;
     }
     if (clause.type === 'R2') {
       const rate = Number(clause.daily_accrual_rate);
-      let cap = Number(clause.late_fee_cap || 0);
-      if (!cap && clause.late_fee_cap_pct && clause.base_amount) {
-        cap = (Number(clause.late_fee_cap_pct) / 100) * Number(clause.base_amount);
+      const cap = clause.late_fee_cap !== null ? Number(clause.late_fee_cap) : null;
+      let capAmt = cap;
+      if (capAmt === null && clause.late_fee_cap_pct && clause.base_amount) {
+        capAmt = (Number(clause.late_fee_cap_pct) / 100) * Number(clause.base_amount);
       }
-      const accrued = rate * sliders.days_late;
-      const op = accrued > cap ? '>' : '≤';
-      const verdict = accrued > cap ? 'UNSAT' : 'SAT';
-      return `${fmtMoney(rate, currency)}/day × Day ${sliders.days_late} = ${fmtMoney(accrued, currency)} ${op} ${fmtMoney(cap, currency)} → ${verdict}`;
+      // Use counterexample days_late if available, otherwise current slider value
+      const days_late = cxValues['days_late'] !== undefined ? Number(cxValues['days_late']) : sliders.days_late;
+      const accrued = rate * days_late;
+      if (capAmt === null) {
+        return `${fmtMoney(rate, currency)}/day (no cap) → ${isConflict ? 'UNSAT' : 'SAT'}`;
+      }
+      const op = accrued > capAmt ? '>' : '≤';
+      const verdict = accrued > capAmt ? 'UNSAT' : 'SAT';
+      return `${fmtMoney(rate, currency)}/day × Day ${days_late} = ${fmtMoney(accrued, currency)} ${op} ${fmtMoney(capAmt, currency)} → ${verdict}`;
     }
     if (clause.type === 'R3') {
       const a = sliders.party_a_notice_days;
       const b = sliders.party_b_notice_days;
       const op = a !== b ? '≠' : '=';
       const verdict = a !== b ? 'UNSAT' : 'SAT';
-      return `Tenant ${fmtDays(a)} ${op} Landlord ${fmtDays(b)} → ${verdict}`;
+      return `Party A ${fmtDays(a)} ${op} Party B ${fmtDays(b)} → ${verdict}`;
     }
     if (clause.type === 'R6') {
       const uptime = Number(clause.uptime_percent);
@@ -201,7 +210,7 @@ const ClauseProofCard: React.FC<ClauseCardProps> = ({
       return `${Math.round(excluded)} min excl. ${op} ${Math.round(allowed)} min budget → ${verdict}`;
     }
     return null;
-  }, [clause, jurisdiction, currency, sliders]);
+  }, [clause, jurisdiction, currency, sliders, verdict, isConflict]);
 
   // Build slider config
   const sliderConfig = useMemo(() => {
@@ -224,11 +233,21 @@ const ClauseProofCard: React.FC<ClauseCardProps> = ({
     }
     if (clause.type === 'R2') {
       const rate = Number(clause.daily_accrual_rate);
-      let cap = Number(clause.late_fee_cap || 0);
-      if (!cap && clause.late_fee_cap_pct && clause.base_amount) {
-        cap = (Number(clause.late_fee_cap_pct) / 100) * Number(clause.base_amount);
+      const cap = clause.late_fee_cap !== null ? Number(clause.late_fee_cap) : null;
+      let capAmt = cap;
+      if (capAmt === null && clause.late_fee_cap_pct && clause.base_amount) {
+        capAmt = (Number(clause.late_fee_cap_pct) / 100) * Number(clause.base_amount);
       }
-      const breachDay = rate > 0 ? Math.ceil(cap / rate) : 30;
+      
+      // Unbounded penalty: no cap specified, no slider needed
+      if (capAmt === null) {
+        return null;
+      }
+      
+      // Use counterexample days_late for breach hint if available
+      const breachDay = cxValues['days_late'] !== undefined 
+        ? Number(cxValues['days_late'])
+        : (rate > 0 ? Math.floor(capAmt / rate) + 1 : 30);
       return {
         key: 'days_late' as const,
         label: 'Days Payment Late',
@@ -244,22 +263,22 @@ const ClauseProofCard: React.FC<ClauseCardProps> = ({
       return [
         {
           key: 'party_a_notice_days' as const,
-          label: clause.mutual_termination ? 'Notice Period' : 'Tenant Notice',
+          label: 'Party A Notice',
           min: 1,
           max: 120,
           step: 1,
           format: (v: number) => fmtDays(v),
-          hint: 'Set equal to Landlord to satisfy',
+          hint: 'Set equal to Party B to satisfy',
           currentKey: 'party_a_notice_days' as keyof SliderState,
         },
         {
           key: 'party_b_notice_days' as const,
-          label: 'Landlord Notice',
+          label: 'Party B Notice',
           min: 1,
           max: 120,
           step: 1,
           format: (v: number) => fmtDays(v),
-          hint: 'Set equal to Tenant to satisfy',
+          hint: 'Set equal to Party A to satisfy',
           currentKey: 'party_b_notice_days' as keyof SliderState,
         },
       ];
@@ -492,6 +511,7 @@ export const VerdictScreen: React.FC<VerdictScreenProps> = ({
                 jurisdiction={jurisdiction}
                 currency={currency}
                 sliders={sliders}
+                verdict={verdict}
                 onSlide={onSlide}
               />
             ))}

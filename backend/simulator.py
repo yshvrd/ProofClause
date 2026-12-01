@@ -230,17 +230,29 @@ def _build_sim_counterexample(
             # Resolve flat cap
             if clause.late_fee_cap is not None:
                 cap = clause.late_fee_cap
+                days = merged.get("days_late", Decimal("30"))
+                values["days_late"] = days
+                values["late_fee_cap"] = cap
+                values["daily_accrual_rate"] = rate
+                overcharge = rate * days - cap
+                if overcharge > Decimal("0"):
+                    values["overcharge"] = overcharge
             elif clause.late_fee_cap_pct is not None and clause.base_amount is not None:
                 cap = clause.late_fee_cap_pct / Decimal("100") * clause.base_amount
+                days = merged.get("days_late", Decimal("30"))
+                values["days_late"] = days
+                values["late_fee_cap"] = cap
+                values["daily_accrual_rate"] = rate
+                overcharge = rate * days - cap
+                if overcharge > Decimal("0"):
+                    values["overcharge"] = overcharge
             else:
-                continue
-            days = merged.get("days_late", Decimal("30"))
-            values["days_late"] = days
-            values["late_fee_cap"] = cap
-            values["daily_accrual_rate"] = rate
-            overcharge = rate * days - cap
-            if overcharge > Decimal("0"):
-                values["overcharge"] = overcharge
+                # Unbounded penalty: no cap specified
+                # Add a default days_late value for display purposes
+                days = merged.get("days_late", Decimal("30"))
+                values["days_late"] = days
+                values["daily_accrual_rate"] = rate
+                # late_fee_cap is None to indicate unbounded
 
         elif isinstance(clause, R3Clause):
             pa = merged.get("party_a_notice_days", Decimal(str(clause.party_a_notice_days)))
@@ -308,7 +320,13 @@ def _statute_id_for(clause: Clause, jurisdiction: Jurisdiction) -> str | None:
     if isinstance(clause, R1Clause) and jurisdiction == "US_CA":
         return "US_CA_CIV_RES_DEPOSIT" if clause.residential else None
     if isinstance(clause, R2Clause) and jurisdiction == "INDIA":
-        return "IND_ICA_S74" if clause.escalates_after_default else None
+        if clause.escalates_after_default:
+            return "IND_ICA_S74"
+        if clause.late_fee_cap is None and not (
+            clause.late_fee_cap_pct is not None and clause.base_amount is not None
+        ):
+            return "IND_ICA_S74"
+        return None
     if isinstance(clause, R4Clause) and jurisdiction == "INDIA":
         return "IND_RBI_PREDEBIT_24H"
     if isinstance(clause, R4Clause) and jurisdiction == "US_CA":
@@ -320,6 +338,7 @@ def _explain_sim(
     clause: Clause, jurisdiction: Jurisdiction, merged: dict[str, Decimal]
 ) -> str:
     cid = clause.clause_id
+    sym = "$" if jurisdiction == "US_CA" else "₹"
     if isinstance(clause, R1Clause):
         dep = merged.get("deposit_amount", clause.deposit_amount)
         multiplier = _r1_statutory_multiplier(clause, jurisdiction)
@@ -328,20 +347,30 @@ def _explain_sim(
             excess = dep - cap
             stat = "IND_MTA_RES_DEPOSIT" if jurisdiction == "INDIA" else "US_CA_CIV_RES_DEPOSIT"
             return (
-                f"Clause {cid}: security deposit ₹{dep:,.0f} exceeds the "
-                f"statutory cap ₹{cap:,.0f} ({stat}) by ₹{excess:,.0f}."
+                f"Clause {cid}: security deposit {sym}{dep:,.0f} exceeds the "
+                f"statutory cap {sym}{cap:,.0f} ({stat}) by {sym}{excess:,.0f}."
             )
         return f"Clause {cid}: security deposit exceeds the contractual multiplier cap."
 
     if isinstance(clause, R2Clause):
         rate = clause.daily_accrual_rate
-        cap = clause.late_fee_cap or Decimal("0")
+        cap = clause.late_fee_cap
+        if cap is None:
+            # Unbounded penalty: no cap specified
+            days = merged.get("days_late", Decimal("30"))
+            return (
+                f"Clause {cid}: open-ended daily penalty of {sym}{rate:,.2f}/day has no upper cap — "
+                f"violates Indian Contract Act §74 reasonableness limits (IND_ICA_S74)."
+            )
+        # Resolve percentage-based cap
+        if cap == Decimal("0") and clause.late_fee_cap_pct is not None and clause.base_amount is not None:
+            cap = clause.late_fee_cap_pct / Decimal("100") * clause.base_amount
         days = merged.get("days_late", Decimal("30"))
         overcharge = rate * days - cap
         return (
-            f"Clause {cid}: daily accrual ₹{rate:,.2f}/day × {days:,.0f} days = "
-            f"₹{rate * days:,.2f} exceeds the late-fee cap ₹{cap:,.2f} "
-            f"(overcharge: ₹{overcharge:,.2f})."
+            f"Clause {cid}: daily accrual {sym}{rate:,.2f}/day × {days:,.0f} days = "
+            f"{sym}{rate * days:,.2f} exceeds the late-fee cap {sym}{cap:,.2f} "
+            f"(overcharge: {sym}{overcharge:,.2f})."
         )
 
     if isinstance(clause, R3Clause):

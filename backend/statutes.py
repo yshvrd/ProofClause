@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import z3
+
 from .models import Jurisdiction
 
 if TYPE_CHECKING:
@@ -15,6 +17,7 @@ class StatuteRule:
     rule_id: str
     jurisdiction: Jurisdiction
     citation: str
+    unbounded_penalty_check: bool = False  # True for rules that flag open-ended penalties
 
     def to_z3(self, ctx: "CompileContext") -> None:
         """Add the Z3 assertion for this rule to the context."""
