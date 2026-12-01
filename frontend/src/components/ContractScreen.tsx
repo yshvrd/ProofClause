@@ -1,11 +1,9 @@
 /**
  * ContractScreen — Screen 2.
  *
- * Two side-by-side boxes:
- *   Left  — Custom contract: dashed dropzone + textarea (drop OR paste)
- *   Right — Instant sample contracts from GET /api/presets
- *
- * "Run Formal Proof →" calls POST /api/analyze then advances to Screen 3.
+ * Mirrors the Intro / Country hierarchy:
+ *   brand label → tag → heading → subtitle → jurisdiction back-pill →
+ *   two-box grid (custom contract | instant presets) → Run Formal Proof CTA
  */
 
 import React, { useCallback, useRef, useState } from 'react';
@@ -29,7 +27,9 @@ function juriLabel(j: Jurisdiction): string {
 }
 
 function currencyLabel(p: PresetSummary): string {
-  return `${p.jurisdiction === 'INDIA' ? 'IN · INR ₹' : p.jurisdiction === 'US_CA' ? 'US · USD $' : 'LOGIC ONLY'}`;
+  if (p.jurisdiction === 'INDIA') return 'IN · INR ₹';
+  if (p.jurisdiction === 'US_CA') return 'US · USD $';
+  return 'LOGIC ONLY';
 }
 
 interface ContractScreenProps {
@@ -95,139 +95,154 @@ export const ContractScreen: React.FC<ContractScreenProps> = ({
 
   return (
     <main className="contract-screen">
-      <div className="contract-screen-heading">
-        <div
-          className="pill pill-toggle"
-          onClick={onBackToCountry}
-          role="button"
-          tabIndex={0}
-          onKeyDown={(e) => { if (e.key === 'Enter') onBackToCountry(); }}
-          title="Click to change jurisdiction"
-        >
-          ← {juriLabel(jurisdiction)}
-        </div>
-        <h1 style={{ fontSize: '1.5rem', fontWeight: 800, letterSpacing: '-0.02em' }}>
-          Add a contract to verify
-        </h1>
-      </div>
+      <div className="contract-inner">
 
-      <div className="contract-screen-grid">
-        {/* Left box — Custom contract */}
-        <div className="contract-box">
-          <div className="contract-box-title">Custom Contract</div>
+        {/* Brand label */}
+        <div className="contract-brand-label">ProofClause</div>
 
-          {/* Dropzone */}
+        {/* Monospace tag */}
+        <div className="contract-tag mono">[ STEP 02 / ADD CONTRACT ]</div>
+
+        {/* Heading */}
+        <h1 className="contract-heading">Add a contract to verify</h1>
+
+        {/* Subtitle */}
+        <p className="contract-subtitle">
+          Drop a PDF, paste text, or pick an instant sample contract to run a
+          formal Z3 proof against.
+        </p>
+
+        {/* Jurisdiction back-pill */}
+        <div className="contract-juri-back">
           <div
-            className={`dropzone${dragOver ? ' drag-over' : ''}`}
-            onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-            onDragLeave={() => setDragOver(false)}
-            onDrop={handleDrop}
-            onClick={() => fileInputRef.current?.click()}
-            style={{ cursor: 'pointer' }}
+            className="pill pill-toggle"
+            onClick={onBackToCountry}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => { if (e.key === 'Enter') onBackToCountry(); }}
+            title="Click to change jurisdiction"
           >
-            <div className="dropzone-label">
-              {extracting ? 'Extracting…' : '↓ Drop .pdf / .txt here'}
+            ← {juriLabel(jurisdiction)}
+          </div>
+        </div>
+
+        {/* Two-box grid */}
+        <div className="contract-screen-grid">
+
+          {/* Left box — Custom contract */}
+          <div className="contract-box">
+            <div className="contract-box-title">Custom Contract</div>
+
+            <div
+              className={`dropzone${dragOver ? ' drag-over' : ''}`}
+              onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={handleDrop}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <div className="dropzone-label">
+                {extracting ? 'Extracting…' : '↓ Drop .pdf / .txt here'}
+              </div>
+              <div className="dropzone-sub">or click to browse</div>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".pdf,.txt"
+                className="visually-hidden"
+                onChange={handleBrowse}
+              />
             </div>
-            <div className="dropzone-sub">or click to browse</div>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".pdf,.txt"
-              className="visually-hidden"
-              onChange={handleBrowse}
+
+            {fileBadge && (
+              <div className="file-badge">
+                <span>📄</span>
+                <span className="file-badge-name">{fileBadge.name}</span>
+                <span className="text-mono text-dim" style={{ fontSize: '0.65rem' }}>
+                  {fileBadge.pages} page{fileBadge.pages !== 1 ? 's' : ''}
+                </span>
+              </div>
+            )}
+
+            {extractError && (
+              <div className="inline-error">{extractError}</div>
+            )}
+
+            <textarea
+              className="contract-textarea"
+              placeholder="…or paste contract text here"
+              value={sourceText}
+              onChange={(e) => {
+                onChangeText(e.target.value);
+                if (fileBadge) setFileBadge(null);
+              }}
+              rows={10}
+              spellCheck={false}
             />
           </div>
 
-          {/* File badge after extraction */}
-          {fileBadge && (
-            <div className="file-badge">
-              <span>📄</span>
-              <span className="file-badge-name">{fileBadge.name}</span>
-              <span className="text-mono text-muted" style={{ fontSize: '0.6rem' }}>
-                {fileBadge.pages} page{fileBadge.pages !== 1 ? 's' : ''}
-              </span>
-            </div>
-          )}
+          {/* Right box — Instant sample contracts */}
+          <div className="contract-box">
+            <div className="contract-box-title">Instant Sample Contracts</div>
 
-          {/* Extraction error */}
-          {extractError && (
-            <div className="inline-error">{extractError}</div>
-          )}
-
-          {/* Textarea for paste / view */}
-          <textarea
-            className="contract-textarea"
-            placeholder="…or paste contract text here"
-            value={sourceText}
-            onChange={(e) => {
-              onChangeText(e.target.value);
-              // Clear file badge when user manually edits
-              if (fileBadge) setFileBadge(null);
-            }}
-            rows={10}
-            spellCheck={false}
-          />
-        </div>
-
-        {/* Right box — Instant sample contracts */}
-        <div className="contract-box">
-          <div className="contract-box-title">Instant Sample Contracts</div>
-
-          {presets.length === 0 ? (
-            <div style={{ color: 'var(--tx-muted)', fontSize: '0.75rem', fontFamily: 'var(--mono)', padding: '12px 0' }}>
-              Loading presets…
-            </div>
-          ) : (
-            <div className="preset-list">
-              {presets.map((preset) => (
-                <div
-                  key={preset.id}
-                  className={`preset-item${selectedPresetId === preset.id ? ' selected' : ''}`}
-                  onClick={() => onSelectPreset(preset.id)}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') onSelectPreset(preset.id); }}
-                  aria-pressed={selectedPresetId === preset.id}
-                >
-                  <div className="preset-item-header">
-                    <div className="preset-item-name">{preset.name}</div>
-                    {selectedPresetId === preset.id && (
-                      <div className="preset-check" aria-hidden="true">✓</div>
-                    )}
+            {presets.length === 0 ? (
+              <div style={{ color: 'var(--tx-dim)', fontSize: '0.8rem', fontFamily: 'var(--mono)', padding: '12px 0' }}>
+                Loading presets…
+              </div>
+            ) : (
+              <div className="preset-list">
+                {presets.map((preset) => (
+                  <div
+                    key={preset.id}
+                    className={`preset-item${selectedPresetId === preset.id ? ' selected' : ''}`}
+                    onClick={() => onSelectPreset(preset.id)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') onSelectPreset(preset.id); }}
+                    aria-pressed={selectedPresetId === preset.id}
+                  >
+                    <div className="preset-item-header">
+                      <div className="preset-item-name">{preset.name}</div>
+                      {selectedPresetId === preset.id && (
+                        <div className="preset-check" aria-hidden="true">✓</div>
+                      )}
+                    </div>
+                    <div className="preset-item-meta">{currencyLabel(preset)}</div>
+                    <div className="preset-item-tags">
+                      {presetTags(preset.id).map((tag) => (
+                        <span key={tag} className="preset-tag">{tag}</span>
+                      ))}
+                    </div>
                   </div>
-                  <div className="preset-item-meta">{currencyLabel(preset)}</div>
-                  <div className="preset-item-tags">
-                    {presetTags(preset.id).map((tag) => (
-                      <span key={tag} className="preset-tag">{tag}</span>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
+                ))}
+              </div>
+            )}
+          </div>
 
-      {/* Inline API error */}
-      {error && (
-        <div className="inline-error" style={{ maxWidth: 900, width: '100%' }}>
-          {error}
         </div>
-      )}
 
-      <div className="contract-screen-nav">
-        {loading && (
-          <span className="text-mono text-dim" style={{ fontSize: '0.7rem' }}>
-            Running Z3 proof…
-          </span>
+        {/* API error */}
+        {error && (
+          <div className="inline-error" style={{ maxWidth: 980, width: '100%', marginTop: '1rem' }}>
+            {error}
+          </div>
         )}
-        <button
-          className="btn btn-primary"
-          onClick={onRunProof}
-          disabled={!canRunProof}
-        >
-          {loading ? '…' : 'Run Formal Proof →'}
-        </button>
+
+        {/* Run proof CTA */}
+        <div className="contract-screen-nav">
+          {loading && (
+            <span className="text-mono text-dim" style={{ fontSize: '0.8rem' }}>
+              Running Z3 proof…
+            </span>
+          )}
+          <button
+            className="btn btn-primary intro-cta-btn"
+            onClick={onRunProof}
+            disabled={!canRunProof}
+          >
+            {loading ? '…' : 'Run Formal Proof →'}
+          </button>
+        </div>
+
       </div>
     </main>
   );
