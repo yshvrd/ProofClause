@@ -106,7 +106,7 @@ export async function extractPdf(file: File): Promise<{
     method: 'POST',
     body: formData,
   });
-  const _ms = Math.round(performance.now() - t0);
+  Math.round(performance.now() - t0); // round-trip time (unused for extract-pdf)
   if (!res.ok) {
     const body = await res.json().catch(() => ({ detail: res.statusText }));
     const msg =

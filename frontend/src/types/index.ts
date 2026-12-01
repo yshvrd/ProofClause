@@ -133,7 +133,28 @@ export interface SliderState {
   party_b_notice_days: number;
 }
 
+/** One entry in the persistent Required Redlines log */
+export interface RedlineEntry {
+  /** Unique ID: "<clause_id>-<timestamp-ms>" */
+  id: string;
+  clause_id: string;
+  statute_id: string | null;
+  explanation: string;
+  /** Original (baseline) human-readable value string from first analyze */
+  baseline_value: string | null;
+  /** Override that resolved or changed the entry (null = from analyze) */
+  slider_override: Partial<SliderState> | null;
+  /** true when a later simulate returns SAT for this clause */
+  resolved: boolean;
+  /** Human-readable resolved value string (after slider fix) */
+  resolved_value: string | null;
+  /** ISO timestamp when resolved */
+  resolved_at: string | null;
+}
+
 export interface AnalysisState {
+  /** Guided 4-screen flow: 0=Intro, 1=Country, 2=Contract, 3=Verdict */
+  screen: 0 | 1 | 2 | 3;
   verdict: Verdict | null;
   presetId: string | null;
   jurisdiction: Jurisdiction;
@@ -150,4 +171,8 @@ export interface AnalysisState {
   /** Independent partial-render tracking (Req 11.5) */
   highlighting: RenderStatus;
   graphEdges: RenderStatus;
+  /** Persistent Required Redlines log — accumulates across analyze + simulate */
+  redlines: RedlineEntry[];
+  /** Original clause values captured at first analyze (for diff display) */
+  baselineClauses: Clause[];
 }

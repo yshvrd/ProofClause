@@ -1,0 +1,234 @@
+/**
+ * ContractScreen — Screen 2.
+ *
+ * Two side-by-side boxes:
+ *   Left  — Custom contract: dashed dropzone + textarea (drop OR paste)
+ *   Right — Instant sample contracts from GET /api/presets
+ *
+ * "Run Formal Proof →" calls POST /api/analyze then advances to Screen 3.
+ */
+
+import React, { useCallback, useRef, useState } from 'react';
+import { extractPdf } from '../api/client';
+import type { Jurisdiction, PresetSummary } from '../types';
+
+const PRESET_CLAUSE_TAGS: Record<string, string[]> = {
+  indian_residential_lease: ['Security Deposit', 'Late Fee Cap', 'Termination Notice'],
+  us_saas_subscription:     ['Auto-Renewal', 'Liability Cap', 'FTC Notice'],
+  internal_logic_check:     ['Pure Z3 Proof', 'No Statutes', 'Math Only'],
+};
+
+function presetTags(presetId: string): string[] {
+  return PRESET_CLAUSE_TAGS[presetId] ?? ['Clause 1', 'Clause 2', 'Clause 3'];
+}
+
+function juriLabel(j: Jurisdiction): string {
+  if (j === 'INDIA') return 'India · INR ₹';
+  if (j === 'US_CA') return 'US/CA · USD $';
+  return 'Internal Logic';
+}
+
+function currencyLabel(p: PresetSummary): string {
+  return `${p.jurisdiction === 'INDIA' ? 'IN · INR ₹' : p.jurisdiction === 'US_CA' ? 'US · USD $' : 'LOGIC ONLY'}`;
+}
+
+interface ContractScreenProps {
+  jurisdiction: Jurisdiction;
+  presets: PresetSummary[];
+  sourceText: string;
+  loading: boolean;
+  onChangeText: (t: string) => void;
+  onSelectPreset: (presetId: string) => void;
+  onRunProof: () => void;
+  onBackToCountry: () => void;
+  selectedPresetId: string | null;
+  error: string | null;
+}
+
+export const ContractScreen: React.FC<ContractScreenProps> = ({
+  jurisdiction,
+  presets,
+  sourceText,
+  loading,
+  onChangeText,
+  onSelectPreset,
+  onRunProof,
+  onBackToCountry,
+  selectedPresetId,
+  error,
+}) => {
+  const [dragOver, setDragOver] = useState(false);
+  const [extracting, setExtracting] = useState(false);
+  const [extractError, setExtractError] = useState<string | null>(null);
+  const [fileBadge, setFileBadge] = useState<{ name: string; pages: number } | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleFile = useCallback(async (file: File) => {
+    setExtractError(null);
+    setExtracting(true);
+    setFileBadge(null);
+    try {
+      const result = await extractPdf(file);
+      onChangeText(result.text);
+      setFileBadge({ name: result.filename, pages: result.pages });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to extract file';
+      setExtractError(msg);
+    } finally {
+      setExtracting(false);
+    }
+  }, [onChangeText]);
+
+  const handleDrop = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragOver(false);
+    const file = e.dataTransfer.files[0];
+    if (file) handleFile(file);
+  }, [handleFile]);
+
+  const handleBrowse = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) handleFile(file);
+  }, [handleFile]);
+
+  const canRunProof = !loading && (sourceText.trim().length > 0 || selectedPresetId != null);
+
+  return (
+    <main className="contract-screen">
+      <div className="contract-screen-heading">
+        <div
+          className="pill pill-toggle"
+          onClick={onBackToCountry}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => { if (e.key === 'Enter') onBackToCountry(); }}
+          title="Click to change jurisdiction"
+        >
+          ← {juriLabel(jurisdiction)}
+        </div>
+        <h1 style={{ fontSize: '1.5rem', fontWeight: 800, letterSpacing: '-0.02em' }}>
+          Add a contract to verify
+        </h1>
+      </div>
+
+      <div className="contract-screen-grid">
+        {/* Left box — Custom contract */}
+        <div className="contract-box">
+          <div className="contract-box-title">Custom Contract</div>
+
+          {/* Dropzone */}
+          <div
+            className={`dropzone${dragOver ? ' drag-over' : ''}`}
+            onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={handleDrop}
+            onClick={() => fileInputRef.current?.click()}
+            style={{ cursor: 'pointer' }}
+          >
+            <div className="dropzone-label">
+              {extracting ? 'Extracting…' : '↓ Drop .pdf / .txt here'}
+            </div>
+            <div className="dropzone-sub">or click to browse</div>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".pdf,.txt"
+              className="visually-hidden"
+              onChange={handleBrowse}
+            />
+          </div>
+
+          {/* File badge after extraction */}
+          {fileBadge && (
+            <div className="file-badge">
+              <span>📄</span>
+              <span className="file-badge-name">{fileBadge.name}</span>
+              <span className="text-mono text-muted" style={{ fontSize: '0.6rem' }}>
+                {fileBadge.pages} page{fileBadge.pages !== 1 ? 's' : ''}
+              </span>
+            </div>
+          )}
+
+          {/* Extraction error */}
+          {extractError && (
+            <div className="inline-error">{extractError}</div>
+          )}
+
+          {/* Textarea for paste / view */}
+          <textarea
+            className="contract-textarea"
+            placeholder="…or paste contract text here"
+            value={sourceText}
+            onChange={(e) => {
+              onChangeText(e.target.value);
+              // Clear file badge when user manually edits
+              if (fileBadge) setFileBadge(null);
+            }}
+            rows={10}
+            spellCheck={false}
+          />
+        </div>
+
+        {/* Right box — Instant sample contracts */}
+        <div className="contract-box">
+          <div className="contract-box-title">Instant Sample Contracts</div>
+
+          {presets.length === 0 ? (
+            <div style={{ color: 'var(--tx-muted)', fontSize: '0.75rem', fontFamily: 'var(--mono)', padding: '12px 0' }}>
+              Loading presets…
+            </div>
+          ) : (
+            <div className="preset-list">
+              {presets.map((preset) => (
+                <div
+                  key={preset.id}
+                  className={`preset-item${selectedPresetId === preset.id ? ' selected' : ''}`}
+                  onClick={() => onSelectPreset(preset.id)}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') onSelectPreset(preset.id); }}
+                  aria-pressed={selectedPresetId === preset.id}
+                >
+                  <div className="preset-item-header">
+                    <div className="preset-item-name">{preset.name}</div>
+                    {selectedPresetId === preset.id && (
+                      <div className="preset-check" aria-hidden="true">✓</div>
+                    )}
+                  </div>
+                  <div className="preset-item-meta">{currencyLabel(preset)}</div>
+                  <div className="preset-item-tags">
+                    {presetTags(preset.id).map((tag) => (
+                      <span key={tag} className="preset-tag">{tag}</span>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Inline API error */}
+      {error && (
+        <div className="inline-error" style={{ maxWidth: 900, width: '100%' }}>
+          {error}
+        </div>
+      )}
+
+      <div className="contract-screen-nav">
+        {loading && (
+          <span className="text-mono text-dim" style={{ fontSize: '0.7rem' }}>
+            Running Z3 proof…
+          </span>
+        )}
+        <button
+          className="btn btn-primary"
+          onClick={onRunProof}
+          disabled={!canRunProof}
+        >
+          {loading ? '…' : 'Run Formal Proof →'}
+        </button>
+      </div>
+    </main>
+  );
+};

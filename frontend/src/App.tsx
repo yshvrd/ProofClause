@@ -1,116 +1,131 @@
 /**
  * App.tsx — ProofClause root component.
  *
- * Layout:
- *   TopBar  — wordmark + Z3 timing badge + verdict badge + preset pills + jurisdiction switch
- *   Workspace — 2-column grid (ContractDoc 48% | ProofPanel 52%)
- *   UploadModal — for PDF/TXT upload or text paste
+ * Renders:
+ *   TopBar (56px, white, 2px solid #09090B bottom border)
+ *   Screen 0 — IntroScreen
+ *   Screen 1 — CountryScreen
+ *   Screen 2 — ContractScreen
+ *   Screen 3 — VerdictScreen
  */
 
-import React, { useState } from 'react';
-import { ContractDoc } from './components/ContractDoc';
-import { ProofPanel } from './components/ProofPanel';
-import { UploadModal } from './components/UploadModal';
+import React, { useEffect, useState } from 'react';
+import { ContractScreen } from './components/ContractScreen';
+import { CountryScreen } from './components/CountryScreen';
+import { IntroScreen } from './components/IntroScreen';
+import { VerdictScreen } from './components/VerdictScreen';
 import { useAnalysis } from './hooks/useAnalysis';
+import type { Jurisdiction } from './types';
+
+// ---- Dark mode toggle ---------------------------------------------------
+
+function useDarkMode(): [boolean, () => void] {
+  const [dark, setDark] = useState(() => {
+    try {
+      return localStorage.getItem('pc-dark') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    if (dark) {
+      document.documentElement.classList.add('dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+    }
+    try {
+      localStorage.setItem('pc-dark', dark ? '1' : '0');
+    } catch { /* ignore */ }
+  }, [dark]);
+
+  return [dark, () => setDark((d) => !d)];
+}
 
 // ---- TopBar -------------------------------------------------------------
 
+const STEP_LABELS = ['01 Country', '02 Contract', '03 Verdict'];
+
 interface TopBarProps {
-  status: 'SAT' | 'UNSAT' | null;
-  conflictCount: number;
+  screen: 0 | 1 | 2 | 3;
+  dark: boolean;
+  onToggleDark: () => void;
+  onHome: () => void;
   analyzeMs: number | null;
   simulateMs: number | null;
   loading: boolean;
-  jurisdiction: string;
-  presets: any[];
-  activePresetId: string | null;
-  onJurisdictionChange: (j: string) => void;
-  onOpenUpload: () => void;
-  onLoadPreset: (presetId: string) => void;
+  onNewCheck: () => void;
 }
 
 const TopBar: React.FC<TopBarProps> = ({
-  status, conflictCount, analyzeMs, simulateMs, loading,
-  jurisdiction, presets, activePresetId, onJurisdictionChange, onOpenUpload,
-  onLoadPreset,
+  screen, dark, onToggleDark, onHome, analyzeMs, simulateMs, loading, onNewCheck,
 }) => {
-  // Show simulate time when available; fall back to analyze time
   const ms = simulateMs ?? analyzeMs;
-  const msLabel = simulateMs != null ? 'Z3 simulate' : 'Z3 analyze';
-
-  const JURISDICTIONS = ['INDIA', 'US_CA', 'INTERNAL'];
+  const msLabel = simulateMs != null ? 'Z3 sim' : 'Z3';
 
   return (
     <header className="topbar">
-      <div className="topbar-brand">
-        <div className="topbar-name">ProofClause</div>
-        <div className="topbar-sub">Formal Contract Verifier (Z3)</div>
+      {/* Brand */}
+      <div className="topbar-brand" onClick={onHome} role="button" tabIndex={0}
+        onKeyDown={(e) => { if (e.key === 'Enter') onHome(); }}
+        aria-label="ProofClause home"
+      >
+        <div className="topbar-icon" aria-hidden="true" />
+        <span className="topbar-name">ProofClause</span>
       </div>
 
-      <div className="preset-pills">
-        {presets.map((p) => (
+      {/* Breadcrumb — only on screens 1-3 */}
+      {screen >= 1 && screen <= 3 && (
+        <nav className="topbar-breadcrumb" aria-label="Steps">
+          {STEP_LABELS.map((label, i) => {
+            const stepScreen = (i + 1) as 1 | 2 | 3;
+            const isActive = screen === stepScreen;
+            return (
+              <React.Fragment key={label}>
+                {i > 0 && <span className="breadcrumb-sep" aria-hidden="true">→</span>}
+                <span className={`breadcrumb-step${isActive ? ' active' : ''}`}>
+                  {label}
+                </span>
+              </React.Fragment>
+            );
+          })}
+        </nav>
+      )}
+
+      {/* Right side */}
+      <div className="topbar-right">
+        {/* Z3 timing pill */}
+        {ms != null && !loading && (
+          <span className="pill pill-z3" title="Z3 round-trip time">
+            [{msLabel} · {ms} ms]
+          </span>
+        )}
+        {loading && (
+          <span className="pill pill-z3">
+            [solving…]
+          </span>
+        )}
+
+        {/* [+ NEW CHECK] on screen 3 */}
+        {screen === 3 && (
           <button
-            key={p.id}
-            className={`preset-pill ${activePresetId === p.id ? 'active' : ''}`}
-            onClick={() => onLoadPreset(p.id)}
+            className="pill pill-new"
+            onClick={onNewCheck}
+            title="Start a new check"
           >
-            {p.name}
+            [+ NEW CHECK]
           </button>
-        ))}
+        )}
+
+        {/* [DARK] / [LIGHT] toggle */}
         <button
-          className="preset-pill"
-          onClick={onOpenUpload}
-          style={{ borderColor: 'var(--tx-dim)', color: 'var(--tx-dim)' }}
+          className="pill pill-toggle"
+          onClick={onToggleDark}
+          aria-label="Toggle dark mode"
         >
-          + Upload
+          {dark ? '[LIGHT]' : '[DARK]'}
         </button>
       </div>
-
-      <div className="juri-switch">
-        {JURISDICTIONS.map((j) => (
-          <button
-            key={j}
-            className={`juri-btn ${jurisdiction === j ? 'active' : ''}`}
-            onClick={() => onJurisdictionChange(j)}
-          >
-            {j === 'INDIA' ? 'India' : j === 'US_CA' ? 'US / CA' : 'Internal'}
-          </button>
-        ))}
-      </div>
-
-      {loading && (
-        <div className="timing-badge">
-          <span className="spinner" />
-          solving…
-        </div>
-      )}
-
-      {ms != null && !loading && (
-        <div className="timing-badge">
-          <span>{msLabel}:</span>
-          <span className="t-sep">|</span>
-          <span className="t-val">{ms} ms</span>
-        </div>
-      )}
-
-      {status === 'UNSAT' && (
-        <div className="verdict-badge unsat">
-          <div className="verdict-dot" />
-          {conflictCount} VIOLATION{conflictCount !== 1 ? 'S' : ''} · UNSAT
-        </div>
-      )}
-      {status === 'SAT' && (
-        <div className="verdict-badge sat">
-          <div className="verdict-dot" />
-          SATISFIED · SAT
-        </div>
-      )}
-      {status === null && !loading && (
-        <div className="verdict-badge idle">
-          <div className="verdict-dot" />
-          IDLE
-        </div>
-      )}
     </header>
   );
 };
@@ -120,6 +135,7 @@ const TopBar: React.FC<TopBarProps> = ({
 const App: React.FC = () => {
   const {
     state,
+    setScreen,
     loadPreset,
     setJurisdiction,
     setSourceText,
@@ -130,74 +146,122 @@ const App: React.FC = () => {
   } = useAnalysis();
 
   const {
-    verdict, presetId, jurisdiction, sliders, sourceText,
-    presets, loading, error, analyzeMs, simulateMs,
-    highlighting,
+    screen,
+    verdict,
+    presetId,
+    jurisdiction,
+    sliders,
+    sourceText,
+    presets,
+    loading,
+    error,
+    analyzeMs,
+    simulateMs,
+    redlines,
+    baselineClauses,
   } = state;
 
-  const conflictCount = verdict?.conflicting_clause_ids.length ?? 0;
-  const [uploadModalOpen, setUploadModalOpen] = useState(false);
+  const [dark, toggleDark] = useDarkMode();
 
-  const handleJurisdictionChange = (j: string) => {
-    setJurisdiction(j as any);
+  // Derive preset name for display
+  const presetName =
+    presets.find((p) => p.id === presetId)?.name ?? (sourceText ? 'Custom Contract' : '');
+
+  // ---- Screen 2 handlers ----------------------------------------------
+
+  const handleSelectPreset = async (pid: string) => {
+    // Clear any custom text so the preset is used
+    setSourceText('');
+    await loadPreset(pid);
+    setScreen(3);
   };
 
-  const handleUploadExtracted = (text: string, j: string) => {
-    setSourceText(text);
-    setJurisdiction(j as any);
-    analyzeText();
+  const handleRunProof = async () => {
+    if (presetId && !sourceText.trim()) {
+      // Already analyzed when preset was selected — just navigate
+      setScreen(3);
+      return;
+    }
+    if (sourceText.trim()) {
+      await analyzeText();
+      setScreen(3);
+    }
+  };
+
+  const handleJurisdictionChange = (j: Jurisdiction) => {
+    setJurisdiction(j);
+  };
+
+  // ---- New check: return to Screen 1 ----------------------------------
+  const handleNewCheck = () => {
+    setSourceText('');
+    setScreen(1);
   };
 
   return (
     <>
       <TopBar
-        status={verdict?.status ?? null}
-        conflictCount={conflictCount}
+        screen={screen}
+        dark={dark}
+        onToggleDark={toggleDark}
+        onHome={() => setScreen(0)}
         analyzeMs={analyzeMs}
         simulateMs={simulateMs}
         loading={loading}
-        jurisdiction={jurisdiction}
-        presets={presets}
-        activePresetId={presetId}
-        onJurisdictionChange={handleJurisdictionChange}
-        onOpenUpload={() => setUploadModalOpen(true)}
-        onLoadPreset={loadPreset}
+        onNewCheck={handleNewCheck}
       />
 
       {error && !loading && (
-        <div className="error-banner" style={{ margin: '0', borderRadius: 0 }}>
+        <div className="error-banner" role="alert">
           {error}
         </div>
       )}
 
-      <div className="workspace">
-        <ContractDoc
-          text={sourceText}
-          verdict={verdict}
-          jurisdiction={jurisdiction}
-          onHighlightingStatus={setHighlighting}
-        />
+      {screen === 0 && (
+        <IntroScreen onStart={() => setScreen(1)} />
+      )}
 
-        <ProofPanel
+      {screen === 1 && (
+        <CountryScreen
+          selected={jurisdiction}
+          onSelect={(j) => setJurisdiction(j)}
+          onContinue={() => setScreen(2)}
+        />
+      )}
+
+      {screen === 2 && (
+        <ContractScreen
+          jurisdiction={jurisdiction}
+          presets={presets}
+          sourceText={sourceText}
+          loading={loading}
+          onChangeText={setSourceText}
+          onSelectPreset={handleSelectPreset}
+          onRunProof={handleRunProof}
+          onBackToCountry={() => setScreen(1)}
+          selectedPresetId={presetId}
+          error={error}
+        />
+      )}
+
+      {screen === 3 && (
+        <VerdictScreen
           verdict={verdict}
           jurisdiction={jurisdiction}
+          sourceText={sourceText}
+          presetName={presetName}
           sliders={sliders}
+          baselineClauses={baselineClauses}
+          redlines={redlines}
+          loading={loading}
+          analyzeMs={analyzeMs}
+          simulateMs={simulateMs}
           onSlide={slideAndSimulate}
           onReset={resetSliders}
+          onJurisdictionChange={handleJurisdictionChange}
+          onHighlightingStatus={setHighlighting}
         />
-      </div>
-
-      <UploadModal
-        isOpen={uploadModalOpen}
-        onClose={() => setUploadModalOpen(false)}
-        onExtracted={handleUploadExtracted}
-        onPasted={(text, j) => {
-          setSourceText(text);
-          setJurisdiction(j);
-          analyzeText();
-        }}
-        defaultJurisdiction={jurisdiction}
-      />
+      )}
     </>
   );
 };

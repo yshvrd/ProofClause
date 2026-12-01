@@ -2,14 +2,20 @@
  * useAnalysis — central state hook for ProofClause.
  *
  * Key invariants:
+ *  - Screen 0 is the initial screen. Presets are prefetched in background on
+ *    mount so Screen 2 loads instantly — the user is NOT auto-advanced past Screen 0.
  *  - Slider values are always seeded from the analyze counterexample so the
  *    first simulate call sends the actual contract values, not arbitrary defaults.
- *  - slideAndSimulate immediately updates local slider state (no waiting for
- *    the network round-trip) then fires POST /api/simulate with the full merged
- *    slider set at ~50ms debounce.
- *  - After a simulate response arrives, analyzeMs is cleared so the topbar
- *    shows "Z3 simulate: X ms" not the stale analyze time.
+ *  - slideAndSimulate immediately updates local slider state (no waiting for the
+ *    network round-trip) then fires POST /api/simulate with the full merged slider
+ *    set at ~50ms debounce.
+ *  - After a simulate response arrives, analyzeMs is cleared so the topbar shows
+ *    "Z3 simulate: X ms" not the stale analyze time.
  *  - On 404 session_expired, transparently re-runs /api/analyze, then retries.
+ *  - baselineClauses stores the first analyze result so RedlinesPanel can diff
+ *    original vs current simulated values accurately.
+ *  - redlines accumulates UNSAT entries across both analyze and simulate calls;
+ *    entries are marked resolved when a later call returns SAT for that clause.
  *  - highlighting / graphEdges tracked independently (Req 11.5).
  */
 
@@ -25,6 +31,7 @@ import type {
   AnalysisState,
   Clause,
   Jurisdiction,
+  RedlineEntry,
   RenderStatus,
   SliderState,
   Verdict,
@@ -39,19 +46,14 @@ const INITIAL_SLIDERS: SliderState = {
   party_b_notice_days: 15,
 };
 
-/**
- * Seed slider values from the counterexample returned by /api/analyze so
- * the first simulate call sends the real contract values, not arbitrary guesses.
- */
+/** Seed slider values from the counterexample returned by /api/analyze. */
 function slidersFromVerdict(v: Verdict, prev: SliderState): SliderState {
   const cx = v.counterexample?.values ?? {};
   return {
     days_late:
       cx['days_late'] != null ? Math.round(Number(cx['days_late'])) : prev.days_late,
     deposit_amount:
-      cx['deposit_amount'] != null
-        ? Number(cx['deposit_amount'])
-        : prev.deposit_amount,
+      cx['deposit_amount'] != null ? Number(cx['deposit_amount']) : prev.deposit_amount,
     party_a_notice_days:
       cx['party_a_notice_days'] != null
         ? Math.round(Number(cx['party_a_notice_days']))
@@ -63,14 +65,144 @@ function slidersFromVerdict(v: Verdict, prev: SliderState): SliderState {
   };
 }
 
+// ---- Redline helpers ----------------------------------------------------
+
+function fmtRupee(n: number): string {
+  return `₹${n.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
+}
+function fmtDollar(n: number): string {
+  return `$${n.toLocaleString('en-US', { maximumFractionDigits: 0 })}`;
+}
+function fmtMoney(n: number, currency: 'INR' | 'USD'): string {
+  return currency === 'INR' ? fmtRupee(n) : fmtDollar(n);
+}
+function detectCurrency(verdict: Verdict | null): 'INR' | 'USD' {
+  if (!verdict) return 'INR';
+  const ids = verdict.proof_traces.flatMap((t) => t.clause_ids).join('');
+  if ((ids.includes('R6') || ids.includes('R4')) && !ids.includes('R1')) return 'USD';
+  return 'INR';
+}
+
+/** Build a human-readable baseline value string for a clause. */
+function baselineValueForClause(
+  clauseId: string,
+  clauses: Clause[],
+  currency: 'INR' | 'USD',
+): string | null {
+  const c = clauses.find((cl) => cl.clause_id === clauseId);
+  if (!c) return null;
+  if (c.type === 'R1') return fmtMoney(Number(c.deposit_amount), currency);
+  if (c.type === 'R2') {
+    let cap = Number(c.late_fee_cap || 0);
+    if (!cap && c.late_fee_cap_pct && c.base_amount) {
+      cap = (Number(c.late_fee_cap_pct) / 100) * Number(c.base_amount);
+    }
+    return `${fmtMoney(Number(c.daily_accrual_rate), currency)}/day cap ${fmtMoney(cap, currency)}`;
+  }
+  if (c.type === 'R3')
+    return `A: ${c.party_a_notice_days}d / B: ${c.party_b_notice_days}d`;
+  if (c.type === 'R6')
+    return `${c.uptime_percent}% SLA, ${c.excluded_maintenance_minutes} min excl.`;
+  return null;
+}
+
+/** Build a human-readable resolved value string from current sliders. */
+function resolvedValueFromSliders(
+  clauseId: string,
+  sliders: SliderState,
+  currency: 'INR' | 'USD',
+): string | null {
+  const type = clauseId.replace(/^(R[1-6]).*/, '$1');
+  if (type === 'R1') return fmtMoney(sliders.deposit_amount, currency);
+  if (type === 'R2') return `Day ${sliders.days_late}`;
+  if (type === 'R3')
+    return `A: ${sliders.party_a_notice_days}d / B: ${sliders.party_b_notice_days}d`;
+  return null;
+}
+
+/**
+ * Update the redlines log based on a new verdict.
+ * - New UNSAT clause_ids not yet in log → add entry.
+ * - Clause_ids in log that are no longer conflicting → mark resolved.
+ */
+function updateRedlines(
+  existing: RedlineEntry[],
+  verdict: Verdict,
+  baselineClauses: Clause[],
+  sliders: SliderState,
+  currency: 'INR' | 'USD',
+  fromSimulate: boolean,
+): RedlineEntry[] {
+  const conflictSet = new Set(verdict.conflicting_clause_ids);
+  const now = new Date().toISOString();
+
+  // Build map of existing entries by clause_id
+  const byClause = new Map<string, RedlineEntry>();
+  existing.forEach((e) => byClause.set(e.clause_id, e));
+
+  // Update existing entries: resolve those no longer conflicting
+  const updated = existing.map((entry) => {
+    if (!entry.resolved && !conflictSet.has(entry.clause_id)) {
+      return {
+        ...entry,
+        resolved: true,
+        resolved_at: now,
+        resolved_value: fromSimulate
+          ? resolvedValueFromSliders(entry.clause_id, sliders, currency)
+          : null,
+      };
+    }
+    // Re-open if conflicting again after having been resolved
+    if (entry.resolved && conflictSet.has(entry.clause_id)) {
+      return {
+        ...entry,
+        resolved: false,
+        resolved_at: null,
+        resolved_value: null,
+      };
+    }
+    return entry;
+  });
+
+  // Add new entries for clause_ids not yet seen
+  verdict.proof_traces.forEach((trace) => {
+    trace.clause_ids.forEach((cid) => {
+      if (!byClause.has(cid) && conflictSet.has(cid)) {
+        updated.push({
+          id: `${cid}-${Date.now()}`,
+          clause_id: cid,
+          statute_id: trace.statute_id,
+          explanation: trace.explanation,
+          baseline_value: baselineValueForClause(cid, baselineClauses, currency),
+          slider_override: fromSimulate ? sliders : null,
+          resolved: false,
+          resolved_value: null,
+          resolved_at: null,
+        });
+        // Track so we don't add duplicates within the same verdict
+        byClause.set(cid, updated[updated.length - 1]);
+      } else if (byClause.has(cid)) {
+        // Update explanation if it changed
+        const idx = updated.findIndex((e) => e.clause_id === cid);
+        if (idx !== -1 && updated[idx].explanation !== trace.explanation) {
+          updated[idx] = { ...updated[idx], explanation: trace.explanation };
+        }
+      }
+    });
+  });
+
+  return updated;
+}
+
 // ---- Reducer ------------------------------------------------------------
 
 type Action =
+  | { type: 'SET_SCREEN'; payload: AnalysisState['screen'] }
   | { type: 'SET_PRESETS'; payload: AnalysisState['presets'] }
   | { type: 'SET_LOADING'; payload: boolean }
   | { type: 'SET_ERROR'; payload: string | null }
-  | { type: 'SET_VERDICT'; payload: { verdict: Verdict; ms: number } }
-  | { type: 'SET_SIMULATE_VERDICT'; payload: { verdict: Verdict; ms: number } }
+  | { type: 'SET_VERDICT'; payload: { verdict: Verdict; ms: number; clauses: Clause[] } }
+  | { type: 'SET_SIMULATE_VERDICT'; payload: { verdict: Verdict; ms: number; sliders: SliderState } }
   | { type: 'SET_PRESET_ID'; payload: string | null }
   | { type: 'SET_JURISDICTION'; payload: Jurisdiction }
   | { type: 'SET_SOURCE_TEXT'; payload: string }
@@ -81,6 +213,7 @@ type Action =
 
 function initialState(): AnalysisState {
   return {
+    screen: 0,
     verdict: null,
     presetId: null,
     jurisdiction: 'INDIA',
@@ -94,11 +227,15 @@ function initialState(): AnalysisState {
     simulateMs: null,
     highlighting: 'ok',
     graphEdges: 'ok',
+    redlines: [],
+    baselineClauses: [],
   };
 }
 
 function reducer(state: AnalysisState, action: Action): AnalysisState {
   switch (action.type) {
+    case 'SET_SCREEN':
+      return { ...state, screen: action.payload };
     case 'SET_PRESETS':
       return { ...state, presets: action.payload };
     case 'SET_LOADING':
@@ -107,31 +244,55 @@ function reducer(state: AnalysisState, action: Action): AnalysisState {
       return { ...state, error: action.payload, loading: false };
 
     case 'SET_VERDICT': {
-      // Seed sliders from the new counterexample so the first simulate call
-      // sends actual contract values.
-      const newSliders = slidersFromVerdict(action.payload.verdict, state.sliders);
+      const { verdict, ms, clauses } = action.payload;
+      const newSliders = slidersFromVerdict(verdict, state.sliders);
+      const currency = detectCurrency(verdict);
+      // Capture baseline clauses if this is the first analyze for this preset/text
+      const baseline = clauses.length > 0 ? clauses : state.baselineClauses;
+      const newRedlines = updateRedlines(
+        [], // fresh log on new analyze
+        verdict,
+        baseline,
+        newSliders,
+        currency,
+        false,
+      );
       return {
         ...state,
-        verdict: action.payload.verdict,
-        analyzeMs: action.payload.ms,
-        simulateMs: null,          // clear stale simulate time
+        verdict,
+        analyzeMs: ms,
+        simulateMs: null,
         sliders: newSliders,
         loading: false,
         error: null,
         highlighting: 'ok',
         graphEdges: 'ok',
+        baselineClauses: baseline,
+        redlines: newRedlines,
       };
     }
 
-    case 'SET_SIMULATE_VERDICT':
+    case 'SET_SIMULATE_VERDICT': {
+      const { verdict, ms, sliders } = action.payload;
+      const currency = detectCurrency(verdict);
+      const updatedRedlines = updateRedlines(
+        state.redlines,
+        verdict,
+        state.baselineClauses,
+        sliders,
+        currency,
+        true,
+      );
       return {
         ...state,
-        verdict: action.payload.verdict,
-        simulateMs: action.payload.ms,
-        analyzeMs: null,           // topbar shows simulate time, not analyze time
+        verdict,
+        simulateMs: ms,
+        analyzeMs: null,
         loading: false,
         error: null,
+        redlines: updatedRedlines,
       };
+    }
 
     case 'SET_PRESET_ID':
       return { ...state, presetId: action.payload };
@@ -156,6 +317,7 @@ function reducer(state: AnalysisState, action: Action): AnalysisState {
 
 export interface UseAnalysisReturn {
   state: AnalysisState;
+  setScreen: (s: AnalysisState['screen']) => void;
   loadPreset: (presetId: string) => Promise<void>;
   setJurisdiction: (j: Jurisdiction) => void;
   setSourceText: (t: string) => void;
@@ -174,17 +336,17 @@ export function useAnalysis(): UseAnalysisReturn {
   stateRef.current = state;
 
   // Pending slider overrides for the debounce — stored as the FULL current
-  // slider state, not just the changed key, so we never send a partial set.
+  // slider state so we never send a partial set.
   const pendingSliders = useRef<SliderState | null>(null);
   const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // ---- Core analyze runner (stable ref — never causes stale closure bugs) --
-  const runAnalyzeRef = useRef<(params: {
+  // ---- Core analyze runner (stable ref) ----------------------------------
+  const runAnalyzeRef = useRef<((params: {
     preset_id?: string;
     text?: string;
     clauses?: AnalysisState['clauses'];
     jurisdiction?: Jurisdiction;
-  }) => Promise<Verdict>>();
+  }) => Promise<Verdict>) | undefined>(undefined);
 
   runAnalyzeRef.current = async function runAnalyze(params: {
     preset_id?: string;
@@ -202,21 +364,31 @@ export function useAnalysis(): UseAnalysisReturn {
           : { clauses: params.clauses ?? [], jurisdiction };
 
     const { data, ms } = await postAnalyze(req);
-    dispatch({ type: 'SET_VERDICT', payload: { verdict: data, ms } });
+    // Resolve clauses from the preset summary if available
+    const presetClauses =
+      params.preset_id != null
+        ? (stateRef.current.presets.find((p) => p.id === params.preset_id)?.clauses ?? [])
+        : params.clauses ?? stateRef.current.clauses;
+    dispatch({
+      type: 'SET_VERDICT',
+      payload: { verdict: data, ms, clauses: presetClauses },
+    });
     return data;
   };
 
-  // Stable wrapper so callers never get a stale reference.
   const runAnalyze = useCallback(
     (params: Parameters<NonNullable<typeof runAnalyzeRef.current>>[0]) =>
       runAnalyzeRef.current!(params),
     [],
   );
 
-  // ---- Core simulate runner (stable ref) ----------------------------------
-  const doSimulateRef = useRef<(sessionId: string, sliders: SliderState) => Promise<void>>();
+  // ---- Core simulate runner (stable ref) ---------------------------------
+  const doSimulateRef = useRef<((sessionId: string, sliders: SliderState) => Promise<void>) | undefined>(undefined);
 
-  doSimulateRef.current = async function doSimulate(sessionId: string, sliders: SliderState): Promise<void> {
+  doSimulateRef.current = async function doSimulate(
+    sessionId: string,
+    sliders: SliderState,
+  ): Promise<void> {
     const overrides: Record<string, number> = {
       deposit_amount: sliders.deposit_amount,
       days_late: sliders.days_late,
@@ -226,7 +398,7 @@ export function useAnalysis(): UseAnalysisReturn {
     try {
       const { data, ms } = await postSimulate({ session_id: sessionId, overrides });
       if (!data.session_id) data.session_id = sessionId;
-      dispatch({ type: 'SET_SIMULATE_VERDICT', payload: { verdict: data, ms } });
+      dispatch({ type: 'SET_SIMULATE_VERDICT', payload: { verdict: data, ms, sliders } });
     } catch (err) {
       if (err instanceof SessionExpiredError) {
         try {
@@ -254,43 +426,39 @@ export function useAnalysis(): UseAnalysisReturn {
     [],
   );
 
-  // ---- Init: load presets then auto-load Preset 1 ----------------------
+  // ---- Init: prefetch presets in background — do NOT auto-advance screen --
   useEffect(() => {
     let cancelled = false;
-    async function init() {
+    async function prefetchPresets() {
       try {
         const { data: presets } = await getPresets();
         if (cancelled) return;
         dispatch({ type: 'SET_PRESETS', payload: presets });
-        // Seed sourceText from the preset's cached text before analyze fires.
-        const firstPreset = presets.find((p) => p.id === 'indian_residential_lease');
-        if (firstPreset && (firstPreset as any).text) {
-          dispatch({ type: 'SET_SOURCE_TEXT', payload: (firstPreset as any).text as string });
-        }
-        dispatch({ type: 'SET_JURISDICTION', payload: 'INDIA' });
-        await runAnalyze({ preset_id: 'indian_residential_lease', jurisdiction: 'INDIA' });
-        if (!cancelled) dispatch({ type: 'SET_PRESET_ID', payload: 'indian_residential_lease' });
-      } catch (err) {
-        if (!cancelled) dispatch({ type: 'SET_ERROR', payload: errMsg(err) });
+      } catch {
+        // Non-fatal: presets will be retried when user reaches Screen 2
       }
     }
-    init();
+    prefetchPresets();
     return () => { cancelled = true; };
-    // runAnalyze is stable (useCallback with [] deps via ref pattern).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // ---- Public API -------------------------------------------------------
+  // ---- Public API --------------------------------------------------------
+
+  const setScreen = useCallback((s: AnalysisState['screen']) => {
+    dispatch({ type: 'SET_SCREEN', payload: s });
+  }, []);
 
   const loadPreset = useCallback(async (presetId: string) => {
     const preset = stateRef.current.presets.find((p) => p.id === presetId);
     const jurisdiction = preset?.jurisdiction ?? stateRef.current.jurisdiction;
     dispatch({ type: 'SET_PRESET_ID', payload: presetId });
     dispatch({ type: 'SET_JURISDICTION', payload: jurisdiction });
-    // Seed sourceText immediately from cached preset data so ContractDoc
-    // renders the contract before the analyze response arrives.
-    if (preset && (preset as any).text) {
-      dispatch({ type: 'SET_SOURCE_TEXT', payload: (preset as any).text as string });
+    if (preset?.text) {
+      dispatch({ type: 'SET_SOURCE_TEXT', payload: preset.text });
+    }
+    if (preset?.clauses) {
+      dispatch({ type: 'SET_CLAUSES', payload: preset.clauses });
     }
     try {
       await runAnalyze({ preset_id: presetId, jurisdiction });
@@ -330,20 +498,14 @@ export function useAnalysis(): UseAnalysisReturn {
   }, [runAnalyze]);
 
   /**
-   * Called by RightPane on every slider onChange.
+   * Called by VerdictScreen on every slider onChange.
    * 1. Immediately update local slider state so the UI responds instantly.
-   * 2. Debounce the actual simulate call at ~50ms, always using the LATEST
-   *    full slider state (not just the changed key).
+   * 2. Debounce the actual simulate call at ~50ms.
    */
   const slideAndSimulate = useCallback((overrides: Partial<SliderState>) => {
-    // Update local state immediately for instant UI feedback
     dispatch({ type: 'SET_SLIDER', payload: overrides });
-
-    // Merge override into the current pending set (or current sliders)
     const base = pendingSliders.current ?? stateRef.current.sliders;
     pendingSliders.current = { ...base, ...overrides };
-
-    // Debounce: cancel any pending timer and restart
     if (debounceTimer.current) clearTimeout(debounceTimer.current);
     debounceTimer.current = setTimeout(() => {
       const sessionId = stateRef.current.verdict?.session_id;
@@ -360,7 +522,6 @@ export function useAnalysis(): UseAnalysisReturn {
     if (!v) return;
     const reset = slidersFromVerdict(v, INITIAL_SLIDERS);
     dispatch({ type: 'SET_SLIDER', payload: reset });
-    // Re-simulate with the original values
     const sessionId = v.session_id;
     if (sessionId) doSimulate(sessionId, reset);
   }, [doSimulate]);
@@ -375,6 +536,7 @@ export function useAnalysis(): UseAnalysisReturn {
 
   return {
     state,
+    setScreen,
     loadPreset,
     setJurisdiction,
     setSourceText,
