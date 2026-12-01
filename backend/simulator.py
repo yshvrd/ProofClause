@@ -282,7 +282,7 @@ def _build_sim_proof_traces(
     merged: dict[str, Decimal],
 ) -> list[ProofTrace]:
     """Build a proof trace for each conflicting clause, reflecting current slider values."""
-    from .compiler import _explain, _r1_statutory_multiplier
+    from .compiler import _r1_statutory_multiplier
     traces: list[ProofTrace] = []
     clause_map = {c.clause_id: c for c in clauses}
 
@@ -293,6 +293,7 @@ def _build_sim_proof_traces(
                                      explanation=f"Clause {cid}: contradiction detected."))
             continue
 
+        # Derive statute_id from clause type and jurisdiction
         statute_id = _statute_id_for(clause, jurisdiction)
         explanation = _explain_sim(clause, jurisdiction, merged)
         traces.append(ProofTrace(clause_ids=[cid], statute_id=statute_id,

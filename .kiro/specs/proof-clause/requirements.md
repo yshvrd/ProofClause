@@ -187,8 +187,35 @@ ProofClause is a neuro-symbolic contract and policy contradiction prover. It com
 1. THE Frontend SHALL render a left pane containing the preset selector, jurisdiction toggle, a plain-text contract paste area, and colliding clause quotes highlighted with conflict indicators.
 2. THE Frontend SHALL render a center pane containing an interactive Conflict Graph showing nodes for each clause and edges for each detected contradiction, and a Z3 Proof_Trace panel displaying the plain-English proof text.
 3. THE Frontend SHALL render a right pane containing Counterexample Sliders for the fields `days_late`, `deposit_amount`, and `notice_days`; each slider SHALL trigger a `POST /api/simulate` call and display the updated verdict and ₹/$ overcharge amount in real time.
-4. THE Frontend SHALL apply a dark-blueprint visual style with a dark background and blueprint-grid accent elements throughout all three panes.
+4. THE Frontend SHALL apply an architectural brutalist light theme: `#F8F8F6` grid canvas background, pure white (`#FFFFFF`) cards, `2px solid #000` sharp borders, hard black offset box-shadows (`4px 4px 0 #000`) on key cards, monospace status pills, and an optional `[DARK]` mode toggle that switches to the existing dark blueprint palette.
 5. WHEN a `POST /api/analyze` or `POST /api/simulate` response contains an UNSAT Verdict, THE Frontend SHALL attempt to highlight the colliding clause quotes in the left pane and render the corresponding contradiction edges in the Conflict Graph independently; WHEN clause highlighting fails while Conflict Graph edges render successfully, THE Frontend SHALL treat the successfully rendered graph edges as a partial success without treating the full response as a failure; WHEN Conflict Graph edge rendering fails while clause highlighting succeeds, THE Frontend SHALL treat the successfully highlighted clause quotes as a partial success without treating the full response as a failure.
+
+---
+
+### Requirement 15: Guided Onboarding Flow
+
+**User Story:** As a first-time user, I want a guided step-by-step onboarding flow, so that I can reach a meaningful proof result without reading documentation.
+
+#### Acceptance Criteria
+
+1. THE Frontend SHALL present a guided 4-screen flow on first visit: (a) **Intro** — ProofClause wordmark, one-sentence value proposition, and a "Start" CTA; (b) **Screen 01 Country** — jurisdiction picker (India, US/California, Internal Logic Only) with brief statutory context per choice; (c) **Screen 02 Contract** — side-by-side "Upload PDF / Paste Text" card and "Instant Presets" card, so users can either upload their own document or load one of the three cached presets; (d) **Screen 03 Proof Verdict & Live Redline Fixer** — the full three-pane analysis workspace.
+2. WHEN a user selects a preset in Screen 02, THE Frontend SHALL advance directly to Screen 03 without requiring any additional action.
+3. WHEN a user uploads or pastes contract text in Screen 02 and clicks "Verify", THE Frontend SHALL POST to `/api/analyze` and advance to Screen 03 on success.
+4. THE Frontend SHALL allow navigating back to any previous screen via breadcrumb or back-arrow without losing jurisdiction selection.
+
+---
+
+### Requirement 16: Required Redlines / Changes Log
+
+**User Story:** As a contract reviewer, I want a persistent log of all required redlines identified during the proof session, so that I can export an actionable legal checklist.
+
+#### Acceptance Criteria
+
+1. THE Frontend SHALL render a **Required Redlines / Changes Log** panel in Screen 03 that accumulates one entry per conflicting clause across all UNSAT verdicts returned during the session (from both `/api/analyze` and `/api/simulate`).
+2. EACH log entry SHALL display: the clause ID, the violated statute_id (if any), the numbers-first plain-English explanation from the ProofTrace, and the slider value that triggered the entry (if from a simulate call).
+3. THE Frontend SHALL provide a `[COPY REDLINES]` button that copies all log entries as plain text to the clipboard.
+4. THE Frontend SHALL provide an `[EXPORT .MD]` button that downloads all log entries as a Markdown file named `redlines-<session_id>.md`, formatted as a checklist with `- [ ]` prefix per entry.
+5. WHEN a slider adjustment resolves a previously logged conflict (the simulate response returns SAT for that clause), THE Frontend SHALL mark that log entry as resolved with a strikethrough style rather than removing it, so the full revision history is preserved.
 
 ---
 

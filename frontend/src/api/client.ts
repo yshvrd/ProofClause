@@ -91,3 +91,30 @@ export async function postSimulate(
     body: JSON.stringify(req),
   });
 }
+
+/** POST /api/extract-pdf — extract text from PDF/TXT file */
+export async function extractPdf(file: File): Promise<{
+  filename: string;
+  pages: number;
+  text: string;
+}> {
+  const formData = new FormData();
+  formData.append('file', file);
+
+  const t0 = performance.now();
+  const res = await fetch(`${BASE_URL}/api/extract-pdf`, {
+    method: 'POST',
+    body: formData,
+  });
+  const _ms = Math.round(performance.now() - t0);
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({ detail: res.statusText }));
+    const msg =
+      typeof body?.detail === 'string'
+        ? body.detail
+        : JSON.stringify(body?.detail ?? body);
+    throw new ApiError(res.status, msg);
+  }
+  const data: { filename: string; pages: number; text: string } = await res.json();
+  return data;
+}

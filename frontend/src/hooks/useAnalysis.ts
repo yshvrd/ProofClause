@@ -262,6 +262,12 @@ export function useAnalysis(): UseAnalysisReturn {
         const { data: presets } = await getPresets();
         if (cancelled) return;
         dispatch({ type: 'SET_PRESETS', payload: presets });
+        // Seed sourceText from the preset's cached text before analyze fires.
+        const firstPreset = presets.find((p) => p.id === 'indian_residential_lease');
+        if (firstPreset && (firstPreset as any).text) {
+          dispatch({ type: 'SET_SOURCE_TEXT', payload: (firstPreset as any).text as string });
+        }
+        dispatch({ type: 'SET_JURISDICTION', payload: 'INDIA' });
         await runAnalyze({ preset_id: 'indian_residential_lease', jurisdiction: 'INDIA' });
         if (!cancelled) dispatch({ type: 'SET_PRESET_ID', payload: 'indian_residential_lease' });
       } catch (err) {
@@ -281,6 +287,11 @@ export function useAnalysis(): UseAnalysisReturn {
     const jurisdiction = preset?.jurisdiction ?? stateRef.current.jurisdiction;
     dispatch({ type: 'SET_PRESET_ID', payload: presetId });
     dispatch({ type: 'SET_JURISDICTION', payload: jurisdiction });
+    // Seed sourceText immediately from cached preset data so ContractDoc
+    // renders the contract before the analyze response arrives.
+    if (preset && (preset as any).text) {
+      dispatch({ type: 'SET_SOURCE_TEXT', payload: (preset as any).text as string });
+    }
     try {
       await runAnalyze({ preset_id: presetId, jurisdiction });
     } catch (err) {

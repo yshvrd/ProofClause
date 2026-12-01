@@ -104,6 +104,8 @@ export interface PresetSummary {
   name: string;
   jurisdiction: Jurisdiction;
   currency: string;             // 'INR' | 'USD'
+  text: string;                 // full contract text for ContractDoc highlighting
+  clauses: Clause[];            // pre-validated clause objects for instant offline load
 }
 
 // ---- API request shapes -------------------------------------------------

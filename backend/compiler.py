@@ -682,7 +682,7 @@ def _build_unsat_verdict(
     
     # If we have no clauses provided, return with core results
     if clauses is None:
-        proof_traces = _build_proof_traces(core_labels, ctx.name_of, statute_ids)
+        proof_traces = _build_proof_traces(core_labels, ctx.name_of, statute_ids, jurisdiction=jurisdiction)
         return Verdict(
             status="UNSAT",
             conflicting_clause_ids=sorted(clause_ids_from_core),
@@ -727,7 +727,11 @@ def _build_unsat_verdict(
     clause_ids = sorted(all_conflicting_ids)
     
     # Build plain-English proof traces for ALL conflicting clauses
-    proof_traces = _build_proof_traces(core_labels, ctx.name_of, statute_ids, all_conflicting_ids=clause_ids)
+    # Pass clauses so _build_proof_traces can extract detailed information
+    proof_traces = _build_proof_traces(
+        core_labels, ctx.name_of, statute_ids, all_conflicting_ids=clause_ids, clauses=clauses,
+        jurisdiction=jurisdiction,
+    )
     
     # Build counterexample with values from ALL conflicting clauses
     counterexample = _extract_ce_from_clauses(clauses, clause_ids, jurisdiction)
@@ -747,6 +751,73 @@ def _build_unsat_verdict(
     )
 
 
+def _find_statute_id_for_clause(
+    labels: list[str],
+    name_of: dict[str, str],
+    statute_ids: list[str],
+    clauses: list[Clause] | None,
+    clause_id: str,
+    jurisdiction: "Jurisdiction | None" = None,
+) -> str | None:
+    """Return the most specific statute_id for a given clause.
+
+    Strategy:
+    1. Check labels for a direct ``s(...)`` statute assertion.
+    2. Derive from clause type + jurisdiction.
+    3. Fall back to the first entry in statute_ids.
+    """
+    # 1. Direct statute label in provided labels
+    for label in labels:
+        if label.startswith("s("):
+            # Strip surrounding s( and ) to get the rule_id
+            return label[2:-1]
+
+    # 2. Derive from clause type + active jurisdiction
+    if clauses and clause_id:
+        clause_map = {c.clause_id: c for c in clauses}
+        clause = clause_map.get(clause_id)
+        if clause is not None:
+            # Try provided jurisdiction first; fall back to inferring from statute_ids
+            jur = jurisdiction or _infer_jurisdiction(statute_ids)
+            stat = _statute_id_for(clause, jur)
+            if stat is not None:
+                return stat
+
+    # 3. First available statute from the main core
+    if statute_ids:
+        return statute_ids[0]
+
+    return None
+
+
+def _infer_jurisdiction(statute_ids: list[str]) -> "Jurisdiction | None":
+    """Infer jurisdiction from the set of active statute rule IDs."""
+    for sid in statute_ids:
+        if sid.startswith("IND_"):
+            return "INDIA"
+        if sid.startswith("US_"):
+            return "US_CA"
+    return None
+
+
+def _statute_id_for(clause: Clause, jurisdiction: Jurisdiction | None) -> str | None:
+    """Derive statute_id from clause type and jurisdiction."""
+    if isinstance(clause, R1Clause):
+        if jurisdiction == "INDIA":
+            return "IND_MTA_RES_DEPOSIT" if clause.residential else "IND_MTA_NONRES_DEPOSIT"
+        if jurisdiction == "US_CA":
+            return "US_CA_CIV_RES_DEPOSIT" if clause.residential else None
+    if isinstance(clause, R2Clause):
+        if jurisdiction == "INDIA" and clause.escalates_after_default:
+            return "IND_ICA_S74"
+    if isinstance(clause, R4Clause):
+        if jurisdiction == "INDIA":
+            return "IND_RBI_PREDEBIT_24H"
+        if jurisdiction == "US_CA":
+            return "US_FTC_NEGOPT"
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Proof trace generation
 # ---------------------------------------------------------------------------
@@ -759,16 +830,51 @@ def _r1_holdover_disclaimer() -> str:
     )
 
 
+def _per_clause_core_labels(clause: "Clause", jurisdiction: "Jurisdiction") -> list[str]:
+    """Return the UNSAT core assertion labels from a fresh single-clause solve.
+
+    Used to get the specific label suffixes (e.g. 'cancellation_required',
+    'indemnity_vs_cap') for clauses detected via the per-clause check pass
+    but not present in the main UNSAT core.
+    """
+    temp_ctx = CompileContext()
+    for rule in get_rules(jurisdiction):
+        if _rule_applies(rule.rule_id, [clause]):
+            rule.to_z3(temp_ctx)
+    _compile_clause(temp_ctx, clause, jurisdiction, bind_sliders=True)
+    if temp_ctx.solver.check() == z3.unsat:
+        return [str(c) for c in temp_ctx.solver.unsat_core()]
+    return []
+
+
 def _build_proof_traces(
     core_labels: list[str],
     name_of: dict[str, str],
     statute_ids: list[str],
     all_conflicting_ids: list[str] | None = None,
+    clauses: list[Clause] | None = None,
+    merged: dict[str, Decimal] | None = None,
+    jurisdiction: "Jurisdiction | None" = None,
 ) -> list[ProofTrace]:
     """Produce one ProofTrace per conflicting clause (grouped by clause ID).
-    
+
     If all_conflicting_ids is provided, generate a proof trace for each ID
     even if it's not in the core (for multi-conflict reporting).
+
+    Parameters
+    ----------
+    core_labels:
+        Labels from the unsat core.
+    name_of:
+        Maps label strings to clause IDs.
+    statute_ids:
+        Statute rule IDs from the unsat core.
+    all_conflicting_ids:
+        All conflicting clause IDs (including those detected via per-clause check).
+    clauses:
+        Original clause list (required when all_conflicting_ids is provided).
+    merged:
+        Slider override values (required for simulate path).
     """
     from collections import defaultdict
 
@@ -780,17 +886,27 @@ def _build_proof_traces(
         if cid:
             by_clause[cid].append(label)
 
-    # If all_conflicting_ids is provided, ensure each ID has a trace
-    if all_conflicting_ids:
+    # Ensure every conflicting ID has a trace entry, even if not in the UNSAT core
+    if all_conflicting_ids and clauses:
         for cid in all_conflicting_ids:
             if cid not in by_clause:
-                # Add empty labels for clauses that are only conflicting via per-clause check
                 by_clause[cid] = []
 
+    clause_map: dict[str, Clause] = {c.clause_id: c for c in clauses} if clauses else {}
+
     traces: list[ProofTrace] = []
+
     for cid, labels in by_clause.items():
-        stat_id = statute_ids[0] if statute_ids else None
-        explanation = _explain(cid, labels, stat_id)
+        # For clauses detected via per-clause check (not in main UNSAT core),
+        # their labels list is empty. Run a fresh per-clause solve to get the
+        # actual assertion labels so _explain_rich can format a numbers-first message.
+        effective_labels = labels
+        if not labels and clauses and cid in clause_map and jurisdiction is not None:
+            effective_labels = _per_clause_core_labels(clause_map[cid], jurisdiction)
+
+        stat_id = _find_statute_id_for_clause(effective_labels, name_of, statute_ids, clauses, cid, jurisdiction)
+        clause_obj = clause_map.get(cid)
+        explanation = _explain_rich(cid, effective_labels, stat_id, clause_obj, merged)
         traces.append(
             ProofTrace(
                 clause_ids=[cid],
@@ -813,68 +929,168 @@ def _build_proof_traces(
     return traces
 
 
-def _explain(cid: str, labels: list[str], statute_id: str | None) -> str:
-    """Generate a plain-English explanation from assertion label suffixes."""
+def _explain_rich(
+    cid: str,
+    labels: list[str],
+    statute_id: str | None,
+    clause: "Clause | None",
+    merged: "dict[str, Decimal] | None",
+) -> str:
+    """Generate a numbers-first plain-English explanation.
+
+    Uses concrete clause field values when available; falls back to
+    label-suffix analysis for clauses not in the original list.
+    """
     suffixes = {lbl.split(".", 1)[1] if "." in lbl else lbl for lbl in labels}
 
+    # --- R1: Security Deposit Cap ----------------------------------------
+    if isinstance(clause, R1Clause):
+        dep = merged.get("deposit_amount", clause.deposit_amount) if merged else clause.deposit_amount
+        rent = clause.monthly_rent
+
+        # Determine the binding cap and label
+        if statute_id == "IND_MTA_RES_DEPOSIT":
+            k = Decimal("2")
+            stat_label = "Model Tenancy Act 2021 §11 (IND_MTA_RES_DEPOSIT)"
+        elif statute_id == "IND_MTA_NONRES_DEPOSIT":
+            k = Decimal("6")
+            stat_label = "Model Tenancy Act 2021 (IND_MTA_NONRES_DEPOSIT)"
+        elif statute_id == "US_CA_CIV_RES_DEPOSIT":
+            k = Decimal("1")
+            stat_label = "Cal. Civ. Code §1950.5 (US_CA_CIV_RES_DEPOSIT)"
+        elif clause.multiplier is not None:
+            k = clause.multiplier
+            stat_label = "contractual multiplier cap"
+        else:
+            return f"Clause {cid}: security deposit ₹{dep:,.0f} exceeds the allowed cap."
+
+        cap = k * rent
+        excess = dep - cap
+        return (
+            f"Clause {cid}: security deposit ₹{dep:,.0f} exceeds the "
+            f"{k:g}× monthly rent cap of ₹{cap:,.0f} under {stat_label} "
+            f"(excess: ₹{excess:,.0f})."
+        )
+
+    # --- R2: Late Fee Cap vs Daily Accrual --------------------------------
+    if isinstance(clause, R2Clause):
+        rate = clause.daily_accrual_rate
+        if clause.late_fee_cap is not None:
+            cap = clause.late_fee_cap
+        elif clause.late_fee_cap_pct is not None and clause.base_amount is not None:
+            cap = clause.late_fee_cap_pct / Decimal("100") * clause.base_amount
+        else:
+            cap = Decimal("0")
+
+        if "ica74_non_punitive" in suffixes:
+            esc = clause.escalated_rate or Decimal("0")
+            return (
+                f"Clause {cid}: escalated rate ₹{esc:,.2f}/day after default is "
+                f"more than 2× the base rate ₹{rate:,.2f}/day — potentially punitive "
+                f"under Indian Contract Act 1872 §74 (IND_ICA_S74)."
+            )
+
+        if rate > Decimal("0") and cap >= Decimal("0"):
+            min_day = 1 if cap <= Decimal("0") else int(cap / rate) + 1
+            overcharge = rate * Decimal(str(min_day)) - cap
+            return (
+                f"Clause {cid}: daily accrual ₹{rate:,.2f}/day × {min_day} days = "
+                f"₹{rate * Decimal(str(min_day)):,.2f} exceeds the late-fee cap "
+                f"₹{cap:,.2f} — first breach on day {min_day}, overcharge ₹{overcharge:,.2f}."
+            )
+        return f"Clause {cid}: late-fee accrual rate contradicts the cap."
+
+    # --- R3: Termination Notice Asymmetry ---------------------------------
+    if isinstance(clause, R3Clause):
+        pa = int((merged or {}).get("party_a_notice_days", Decimal(str(clause.party_a_notice_days))))
+        pb = int((merged or {}).get("party_b_notice_days", Decimal(str(clause.party_b_notice_days))))
+        if "symmetry" in suffixes or (clause.mutual_termination and pa != pb):
+            return (
+                f"Clause {cid}: mutual termination is claimed but notice periods are "
+                f"unequal (asymmetry) — Party A: {pa} days, Party B: {pb} days "
+                f"(difference: {abs(pa - pb)} days)."
+            )
+        if "party_a_min" in suffixes or "party_b_min" in suffixes:
+            mn = clause.minimum_notice_days or 0
+            return (
+                f"Clause {cid}: Party A notice {pa}d / Party B notice {pb}d — "
+                f"one or both fall below the {mn}-day contractual minimum."
+            )
+        return f"Clause {cid}: termination notice clause has a logical contradiction."
+
+    # --- R4: Auto-Renewal / Pre-Debit ------------------------------------
+    if isinstance(clause, R4Clause):
+        if "cancellation_required" in suffixes:
+            return (
+                f"Clause {cid}: auto-renewal clause has no cancellation mechanism — "
+                f"violates FTC negative-option rules (US_FTC_NEGOPT)."
+            )
+        if "afa_required" in suffixes:
+            amt = clause.recurring_debit_amount or Decimal("0")
+            return (
+                f"Clause {cid}: recurring debit ₹{amt:,.0f} exceeds ₹15,000 but "
+                f"Additional Factor of Authentication (AFA) is not enabled — "
+                f"violates RBI E-mandate Framework 2026 (IND_RBI_AFA_15K)."
+            )
+        if "opt_out_window" in suffixes:
+            return (
+                f"Clause {cid}: opt-out window {clause.opt_out_days}d ≥ billing "
+                f"cycle {clause.billing_cycle_days}d — cancellation before "
+                f"auto-renewal is impossible."
+            )
+        # India pre-debit notice (statute rule adds the >= 24 assertion)
+        if clause.pre_debit_notice_hours is not None and clause.pre_debit_notice_hours < 24:
+            return (
+                f"Clause {cid}: pre-debit notice {clause.pre_debit_notice_hours}h < 24h "
+                f"minimum — violates RBI E-mandate Framework 2026 (IND_RBI_PREDEBIT_24H)."
+            )
+        return f"Clause {cid}: auto-renewal clause has a constraint violation."
+
+    # --- R5: Liability Cap vs Uncapped Indemnity -------------------------
+    if isinstance(clause, R5Clause):
+        cap = clause.aggregate_liability_cap
+        return (
+            f"Clause {cid}: uncapped indemnification obligation contradicts the "
+            f"aggregate liability cap of ₹{cap:,.0f} — no carve-out link present."
+        )
+
+    # --- R6: SLA Uptime vs Excluded Maintenance --------------------------
+    if isinstance(clause, R6Clause):
+        uptime = clause.uptime_percent
+        excluded = clause.excluded_maintenance_minutes
+        allowed = (Decimal("1") - uptime / Decimal("100")) * Decimal("43200")
+        overage = excluded - allowed
+        return (
+            f"Clause {cid}: {uptime}% SLA uptime allows only {allowed:.1f} min/month "
+            f"downtime, but excluded maintenance is {excluded:.0f} min "
+            f"(overage: {overage:.1f} min)."
+        )
+
+    # --- Fallback: label-suffix only (no clause object available) --------
     if "symmetry" in suffixes:
-        return (
-            f"Clause {cid}: mutual termination is claimed but "
-            "party A and party B have unequal notice periods (asymmetry)."
-        )
+        return f"Clause {cid}: mutual termination claimed but notice periods are unequal (asymmetry)."
     if "party_a_min" in suffixes or "party_b_min" in suffixes:
-        return (
-            f"Clause {cid}: one or both parties' notice period falls below "
-            "the contractual minimum threshold (sub-minimum notice)."
-        )
+        return f"Clause {cid}: one or both notice periods fall below the minimum threshold."
     if "cap_promise" in suffixes or "breach_predicate" in suffixes:
-        return (
-            f"Clause {cid}: the daily accrual rate multiplied by the minimum "
-            "contradiction day exceeds the late-fee cap. The cap is irrecoverably "
-            "breached before the accrual period ends."
-        )
+        return f"Clause {cid}: daily accrual rate exceeds the late-fee cap before the period ends."
     if "ica74_non_punitive" in suffixes:
-        return (
-            f"Clause {cid}: the escalated late-fee rate after default is "
-            "potentially punitive and may be void under Indian Contract Act 1872 §74."
-        )
+        return f"Clause {cid}: escalated late-fee rate is potentially punitive (ICA §74)."
     if "opt_out_window" in suffixes:
-        return (
-            f"Clause {cid}: the opt-out window ({cid}) equals or exceeds the "
-            "billing cycle, making cancellation before auto-renewal impossible."
-        )
+        return f"Clause {cid}: opt-out window equals or exceeds the billing cycle."
     if "afa_required" in suffixes:
-        return (
-            f"Clause {cid}: recurring debit amount exceeds ₹15,000 but "
-            "Additional Factor of Authentication (AFA) is not enabled, "
-            "violating RBI E-mandate Framework 2026."
-        )
+        return f"Clause {cid}: recurring debit > ₹15,000 without AFA (RBI E-mandate 2026)."
     if "cancellation_required" in suffixes:
-        return (
-            f"Clause {cid}: auto-renewal clause lacks a cancellation mechanism, "
-            "violating FTC negative-option rules."
-        )
+        return f"Clause {cid}: auto-renewal lacks a cancellation mechanism (FTC negative-option)."
     if "indemnity_vs_cap" in suffixes:
-        return (
-            f"Clause {cid}: an uncapped indemnification obligation directly "
-            "contradicts the aggregate liability cap in the absence of a "
-            "named carve-out."
-        )
+        return f"Clause {cid}: uncapped indemnity contradicts the aggregate liability cap."
     if "downtime_budget" in suffixes:
-        return (
-            f"Clause {cid}: the excluded maintenance window exceeds the "
-            "downtime budget implied by the headline SLA uptime percentage."
-        )
+        return f"Clause {cid}: excluded maintenance exceeds the SLA downtime budget."
     if "deposit" in suffixes or "contract_cap" in suffixes:
         stat = f" ({statute_id})" if statute_id else ""
-        return (
-            f"Clause {cid}: the security deposit amount exceeds the "
-            f"statutory cap{stat}."
-        )
+        return f"Clause {cid}: security deposit exceeds the statutory cap{stat}."
     if not labels:
-        # Clause detected via per-clause check (not in UNSAT core)
-        return f"Clause {cid}: contradiction detected (verified via individual constraint check)."
-    # Fallback
+        stat = f", statute: {statute_id}" if statute_id else ""
+        return f"Clause {cid}: contradiction detected{stat}."
     return f"Clause {cid}: contradiction detected in constraints {sorted(suffixes)}."
 
 

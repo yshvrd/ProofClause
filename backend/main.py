@@ -4,20 +4,22 @@ Endpoints:
 - GET /api/presets    → list[PresetSummary]
 - POST /api/analyze   → Verdict | 422
 - POST /api/simulate  → Verdict | 404 | 422
+- POST /api/extract-pdf → ExtractResult
 
 CORS middleware enabled with configurable origins via CORS_ORIGINS env var.
 """
 
 from __future__ import annotations
 
+import io
 import os
 import time
 from decimal import Decimal
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .analyzer import analyze, simulate, list_presets_api, AnalyzeRequest, SimulateRequest
 from .models import Verdict, Clause
@@ -56,6 +58,8 @@ class PresetSummary(BaseModel):
     name: str
     jurisdiction: str
     currency: str
+    text: str = ""
+    clauses: list[Any] = Field(default_factory=list)
 
 
 class AnalyzeRequestPydantic(BaseModel):
@@ -72,6 +76,13 @@ class SimulateRequestPydantic(BaseModel):
     overrides: dict[str, float | int]
 
 
+class ExtractResult(BaseModel):
+    """Result of PDF/TXT extraction."""
+    filename: str
+    pages: int
+    text: str
+
+
 # ------------------------------------------------------------------
 # Endpoints
 # ------------------------------------------------------------------
@@ -81,6 +92,67 @@ class SimulateRequestPydantic(BaseModel):
 async def get_presets() -> list[dict[str, Any]]:
     """Return summary metadata for all presets (one-click loading)."""
     return list_presets_api()
+
+
+@app.post("/api/extract-pdf")
+async def post_extract_pdf(file: UploadFile) -> ExtractResult:
+    """Extract text from PDF or TXT file.
+    
+    - 400 if file extension is not .pdf or .txt
+    - 400 if file is empty or unreadable
+    """
+    # Validate file extension
+    filename_lower = file.filename.lower() if file.filename else ""
+    if not filename_lower.endswith(".pdf") and not filename_lower.endswith(".txt"):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid file type. Only .pdf and .txt files are supported.",
+        )
+    
+    # Read file content
+    content = await file.read()
+    if not content:
+        raise HTTPException(
+            status_code=400,
+            detail="File is empty.",
+        )
+    
+    try:
+        if filename_lower.endswith(".pdf"):
+            from pypdf import PdfReader
+            reader = PdfReader(io.BytesIO(content))
+            page_count = len(reader.pages)
+            text_parts = []
+            for page in reader.pages:
+                page_text = page.extract_text()
+                if page_text:
+                    text_parts.append(page_text)
+            text = "\n".join(text_parts)
+        else:  # .txt
+            text = content.decode("utf-8")
+            page_count = 1
+        
+        if not text or not text.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="Could not extract readable text from the file.",
+            )
+        
+        return ExtractResult(
+            filename=file.filename if file.filename else "unknown",
+            pages=page_count,
+            text=text,
+        )
+    except UnicodeDecodeError as e:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Failed to decode file as UTF-8: {e}",
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Failed to process file: {e}",
+        )
 
 
 @app.post("/api/analyze", response_model=Verdict)

@@ -101,7 +101,141 @@ flowchart TD
 
 `compiler.py` and `statutes.py` have no dependency on FastAPI, the extractor, or the LLM. This is what allows the MCP server (Req 12.3) and the PBT suite (Req 13.5) to reuse the exact same encoding without I/O.
 
-## Components and Interfaces
+## UI Design — Usability-Driven Redesign
+
+### Visual Theme: Architectural Brutalist Light Grid
+
+| Token | Value | Usage |
+|---|---|---|
+| `--canvas` | `#F8F8F6` | Page background grid canvas |
+| `--card` | `#FFFFFF` | Card and pane backgrounds |
+| `--border` | `2px solid #000` | All card and section borders |
+| `--shadow-hard` | `4px 4px 0 #000` | Key card offset shadow (TopBar, Verdict card, Redlines panel) |
+| `--mono` | `ui-monospace, Menlo, Consolas` | Clause IDs, statute pills, verdict badges |
+| `--accent-unsat` | `#FF3B3B` | UNSAT verdict badge fill |
+| `--accent-sat` | `#1A7F37` | SAT verdict badge fill |
+| `--tx` | `#1A1A1A` | Primary text |
+| `--tx-dim` | `#5A5A5A` | Secondary text, labels |
+
+A `[DARK]` toggle in the top-right corner switches to the original dark blueprint palette (`--bg: #090d16`, `--border: #1f2937`). The toggle state is persisted in `localStorage`.
+
+Grid canvas: `body` has `background: var(--canvas)` with a subtle `1px` CSS grid pattern at 24px spacing using `repeating-linear-gradient`.
+
+---
+
+### Guided 4-Screen Flow
+
+```
+Screen 0 (Intro)
+  │
+  ▼
+Screen 01 (Country / Jurisdiction)
+  │
+  ▼
+Screen 02 (Contract — Upload PDF/Paste  |  Instant Presets)
+  │  ┌─────────────────────────────────────────────────────────┐
+  │  │  [Upload PDF]  [Paste Text]          [Preset 1]         │
+  │  │  ─────────────────────────          [Preset 2]         │
+  │  │  Dropzone / Textarea                 [Preset 3]         │
+  │  └─────────────────────────────────────────────────────────┘
+  │
+  ▼
+Screen 03 (Proof Verdict & Live Redline Fixer)
+  ┌───────────────┬─────────────────────┬────────────────────┐
+  │ ContractDoc   │   Z3 ProofPanel     │  Redlines / Sliders│
+  │ (highlighted  │   (Proof Traces +   │  (counterexample   │
+  │  contract)    │    Conflict Graph)  │   sliders + log)   │
+  └───────────────┴─────────────────────┴────────────────────┘
+```
+
+**Screen 0 — Intro**
+- Full-screen card: ProofClause wordmark (monospace, 48px), one-sentence pitch ("Formal Z3 proof of contract contradictions — in under 50 ms."), single `[START →]` button with hard black shadow.
+
+**Screen 01 — Country**
+- Three jurisdiction cards side-by-side: India (₹ MTA/RBI rules), US/California ($ CivCode/FTC rules), Internal Logic Only.
+- Each card shows the governing statutes in small monospace text.
+- Selecting one advances to Screen 02.
+
+**Screen 02 — Contract**
+- Two-column grid: left card = "Upload PDF / Paste Text"; right card = "Instant Presets".
+- Left card: mode toggle (PDF | Text), dropzone/textarea, `[Verify Contract]` button.
+- Right card: three preset pills. Clicking any preset immediately triggers `POST /api/analyze` and skips to Screen 03.
+- Jurisdiction badge shown at top; click to go back to Screen 01.
+
+**Screen 03 — Proof Verdict & Live Redline Fixer**
+- Three-pane workspace (see existing layout).
+- TopBar: ProofClause wordmark · Z3 timing badge · UNSAT/SAT verdict badge · preset pills · jurisdiction badge · `[DARK]` toggle.
+- Right pane gains a **Required Redlines / Changes Log** section below the sliders (see Requirement 16).
+
+---
+
+### Required Redlines / Changes Log (Requirement 16)
+
+Located in the right pane below the Counterexample Sliders. Rendered as a bordered card with hard black shadow.
+
+```
+┌────────────────────────────────────────────────────────────┐  ← 2px solid #000, 4px shadow
+│  REQUIRED REDLINES                   [COPY REDLINES] [EXPORT .MD]  │
+├────────────────────────────────────────────────────────────┤
+│  ☐  R1-lease-deposit · IND_MTA_RES_DEPOSIT                │
+│     Security deposit ₹600,000 exceeds the 2× cap...       │
+│     → Fix: reduce deposit to ≤ ₹400,000                   │
+├────────────────────────────────────────────────────────────┤
+│  ☑  R2-lease-late-fee  [RESOLVED ✓]  ~~daily accrual...~~ │  ← strikethrough when slider resolves
+└────────────────────────────────────────────────────────────┘
+```
+
+Each entry renders:
+- `clause_id` in a monospace pill.
+- `statute_id` in a smaller monospace badge (or `INTERNAL` if none).
+- Numbers-first `explanation` from `ProofTrace`.
+- Slider-triggered entries append the override value that caused the state.
+
+`[COPY REDLINES]` calls `navigator.clipboard.writeText(formattedText)`.
+
+`[EXPORT .MD]` generates a Markdown blob:
+```markdown
+# ProofClause Redlines — session <session_id>
+Generated: <ISO timestamp>
+
+## Required Changes
+
+- [ ] **R1-lease-deposit** · IND_MTA_RES_DEPOSIT
+  Security deposit ₹600,000 exceeds the 2× monthly rent cap of ₹400,000 under Model Tenancy Act 2021 §11 (excess: ₹200,000).
+
+- [x] **R2-lease-late-fee** ~~RESOLVED~~
+  Daily accrual ₹166.67/day × 30 days exceeds cap ₹5,000.
+```
+
+---
+
+### Frontend State Changes for Redesign
+
+Add to `AnalysisState`:
+
+```typescript
+// Guided flow
+screen: 0 | 1 | 2 | 3;
+
+// Redlines log (persists across analyze + simulate calls)
+redlines: RedlineEntry[];
+```
+
+```typescript
+export interface RedlineEntry {
+  id: string;               // "<clause_id>-<timestamp>"
+  clause_id: string;
+  statute_id: string | null;
+  explanation: string;
+  slider_override: Partial<SliderState> | null;  // null = from analyze
+  resolved: boolean;        // true when a later simulate returns SAT for this clause
+  resolved_at: string | null;  // ISO timestamp
+}
+```
+
+`redlines` accumulates entries on every UNSAT response. An entry is marked `resolved: true` when a subsequent simulate response's `conflicting_clause_ids` no longer contains that `clause_id`.
+
+---
 
 ### `models.py` — Pydantic v2 schemas (Requirements 1.7, 2.5, 3.5, 4.6, 5.4, 6.5, 14.3)
 

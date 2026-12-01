@@ -290,24 +290,27 @@ def load_preset(preset_id: str) -> PresetContract:
 
 
 def list_presets() -> list[dict[str, Any]]:
-    """Return summary metadata for all presets (GET /api/presets response)."""
-    return [
-        {
-            "id": "indian_residential_lease",
-            "name": "Indian Residential Lease",
-            "jurisdiction": "INDIA",
-            "currency": "INR",
-        },
-        {
-            "id": "saas_cloud_sla",
-            "name": "SaaS Cloud SLA",
-            "jurisdiction": "US_CA",
-            "currency": "USD",
-        },
-        {
-            "id": "asymmetric_employment_offer",
-            "name": "Asymmetric Employment Offer",
-            "jurisdiction": "INDIA",
-            "currency": "INR",
-        },
-    ]
+    """Return summary metadata for all presets (GET /api/presets response).
+
+    Includes ``text`` and ``clauses`` so the frontend can populate
+    ``sourceText`` immediately on preset load without a second request.
+    Clauses are serialised via ``model_dump()`` for JSON wire compatibility.
+    """
+    summaries = []
+    for preset_id in (
+        "indian_residential_lease",
+        "saas_cloud_sla",
+        "asymmetric_employment_offer",
+    ):
+        pc = load_preset(preset_id)
+        summaries.append(
+            {
+                "id": pc.id,
+                "name": pc.name,
+                "jurisdiction": pc.jurisdiction,
+                "currency": pc.currency,
+                "text": pc.text,
+                "clauses": [c.model_dump() for c in pc.clauses],
+            }
+        )
+    return summaries

@@ -2,14 +2,15 @@
  * App.tsx — ProofClause root component.
  *
  * Layout:
- *   TopBar  — wordmark + Z3 timing badge + verdict badge
- *   Workspace — 3-pane grid (LeftPane | CenterPane | RightPane)
+ *   TopBar  — wordmark + Z3 timing badge + verdict badge + preset pills + jurisdiction switch
+ *   Workspace — 2-column grid (ContractDoc 48% | ProofPanel 52%)
+ *   UploadModal — for PDF/TXT upload or text paste
  */
 
-import React from 'react';
-import { CenterPane } from './components/CenterPane';
-import { LeftPane } from './components/LeftPane';
-import { RightPane } from './components/RightPane';
+import React, { useState } from 'react';
+import { ContractDoc } from './components/ContractDoc';
+import { ProofPanel } from './components/ProofPanel';
+import { UploadModal } from './components/UploadModal';
 import { useAnalysis } from './hooks/useAnalysis';
 
 // ---- TopBar -------------------------------------------------------------
@@ -20,14 +21,24 @@ interface TopBarProps {
   analyzeMs: number | null;
   simulateMs: number | null;
   loading: boolean;
+  jurisdiction: string;
+  presets: any[];
+  activePresetId: string | null;
+  onJurisdictionChange: (j: string) => void;
+  onOpenUpload: () => void;
+  onLoadPreset: (presetId: string) => void;
 }
 
 const TopBar: React.FC<TopBarProps> = ({
   status, conflictCount, analyzeMs, simulateMs, loading,
+  jurisdiction, presets, activePresetId, onJurisdictionChange, onOpenUpload,
+  onLoadPreset,
 }) => {
   // Show simulate time when available; fall back to analyze time
   const ms = simulateMs ?? analyzeMs;
   const msLabel = simulateMs != null ? 'Z3 simulate' : 'Z3 analyze';
+
+  const JURISDICTIONS = ['INDIA', 'US_CA', 'INTERNAL'];
 
   return (
     <header className="topbar">
@@ -36,7 +47,36 @@ const TopBar: React.FC<TopBarProps> = ({
         <div className="topbar-sub">Formal Contract Verifier (Z3)</div>
       </div>
 
-      <div className="topbar-gap" />
+      <div className="preset-pills">
+        {presets.map((p) => (
+          <button
+            key={p.id}
+            className={`preset-pill ${activePresetId === p.id ? 'active' : ''}`}
+            onClick={() => onLoadPreset(p.id)}
+          >
+            {p.name}
+          </button>
+        ))}
+        <button
+          className="preset-pill"
+          onClick={onOpenUpload}
+          style={{ borderColor: 'var(--tx-dim)', color: 'var(--tx-dim)' }}
+        >
+          + Upload
+        </button>
+      </div>
+
+      <div className="juri-switch">
+        {JURISDICTIONS.map((j) => (
+          <button
+            key={j}
+            className={`juri-btn ${jurisdiction === j ? 'active' : ''}`}
+            onClick={() => onJurisdictionChange(j)}
+          >
+            {j === 'INDIA' ? 'India' : j === 'US_CA' ? 'US / CA' : 'Internal'}
+          </button>
+        ))}
+      </div>
 
       {loading && (
         <div className="timing-badge">
@@ -56,13 +96,13 @@ const TopBar: React.FC<TopBarProps> = ({
       {status === 'UNSAT' && (
         <div className="verdict-badge unsat">
           <div className="verdict-dot" />
-          {conflictCount} CONFLICT{conflictCount !== 1 ? 'S' : ''} · UNSAT
+          {conflictCount} VIOLATION{conflictCount !== 1 ? 'S' : ''} · UNSAT
         </div>
       )}
       {status === 'SAT' && (
         <div className="verdict-badge sat">
           <div className="verdict-dot" />
-          VERIFIED · SAT
+          SATISFIED · SAT
         </div>
       )}
       {status === null && !loading && (
@@ -72,27 +112,6 @@ const TopBar: React.FC<TopBarProps> = ({
         </div>
       )}
     </header>
-  );
-};
-
-// ---- PartialRenderWarning -----------------------------------------------
-
-const PartialRenderWarning: React.FC<{
-  highlighting: 'ok' | 'failed';
-  graphEdges: 'ok' | 'failed';
-}> = ({ highlighting, graphEdges }) => {
-  if (highlighting === 'ok' && graphEdges === 'ok') return null;
-  if (highlighting === 'failed' && graphEdges === 'failed') return null; // full failure handled elsewhere
-
-  const failedPart = highlighting === 'failed' ? 'clause highlighting' : 'conflict graph';
-  const okPart = highlighting === 'ok' ? 'clause highlighting' : 'conflict graph';
-  return (
-    <div className="partial-warn" style={{ padding: '5px 18px', borderRadius: 0, borderLeft: 'none', borderRight: 'none' }}>
-      ⚠&nbsp;
-      <span>
-        {`${failedPart.charAt(0).toUpperCase() + failedPart.slice(1)} unavailable — ${okPart} rendered successfully.`}
-      </span>
-    </div>
   );
 };
 
@@ -108,17 +127,26 @@ const App: React.FC = () => {
     slideAndSimulate,
     resetSliders,
     setHighlighting,
-    setGraphEdges,
   } = useAnalysis();
 
   const {
     verdict, presetId, jurisdiction, sliders, sourceText,
     presets, loading, error, analyzeMs, simulateMs,
-    highlighting, graphEdges,
+    highlighting,
   } = state;
 
   const conflictCount = verdict?.conflicting_clause_ids.length ?? 0;
-  const bothFailed = highlighting === 'failed' && graphEdges === 'failed';
+  const [uploadModalOpen, setUploadModalOpen] = useState(false);
+
+  const handleJurisdictionChange = (j: string) => {
+    setJurisdiction(j as any);
+  };
+
+  const handleUploadExtracted = (text: string, j: string) => {
+    setSourceText(text);
+    setJurisdiction(j as any);
+    analyzeText();
+  };
 
   return (
     <>
@@ -128,53 +156,48 @@ const App: React.FC = () => {
         analyzeMs={analyzeMs}
         simulateMs={simulateMs}
         loading={loading}
+        jurisdiction={jurisdiction}
+        presets={presets}
+        activePresetId={presetId}
+        onJurisdictionChange={handleJurisdictionChange}
+        onOpenUpload={() => setUploadModalOpen(true)}
+        onLoadPreset={loadPreset}
       />
 
-      <PartialRenderWarning highlighting={highlighting} graphEdges={graphEdges} />
-
       {error && !loading && (
-        <div className="error-banner" style={{ margin: '0', borderRadius: 0, borderLeft: 'none', borderRight: 'none' }}>
+        <div className="error-banner" style={{ margin: '0', borderRadius: 0 }}>
           {error}
         </div>
       )}
 
-      {bothFailed && verdict && (
-        <div className="error-banner" style={{ margin: '0', borderRadius: 0 }}>
-          Graph and highlighting unavailable. Verdict: {verdict.status}
-          {verdict.conflicting_clause_ids.length > 0 && ` — conflicts: ${verdict.conflicting_clause_ids.join(', ')}`}
-        </div>
-      )}
-
       <div className="workspace">
-        <LeftPane
-          presets={presets}
-          activePresetId={presetId}
-          jurisdiction={jurisdiction}
-          sourceText={sourceText}
+        <ContractDoc
+          text={sourceText}
           verdict={verdict}
-          loading={loading}
-          onLoadPreset={loadPreset}
-          onSetJurisdiction={setJurisdiction}
-          onSetSourceText={setSourceText}
-          onAnalyzeText={analyzeText}
+          jurisdiction={jurisdiction}
           onHighlightingStatus={setHighlighting}
         />
 
-        <CenterPane
+        <ProofPanel
           verdict={verdict}
-          loading={loading}
-          onGraphEdgesStatus={setGraphEdges}
-        />
-
-        <RightPane
-          verdict={verdict}
+          jurisdiction={jurisdiction}
           sliders={sliders}
-          simulateMs={simulateMs}
-          loading={loading}
           onSlide={slideAndSimulate}
           onReset={resetSliders}
         />
       </div>
+
+      <UploadModal
+        isOpen={uploadModalOpen}
+        onClose={() => setUploadModalOpen(false)}
+        onExtracted={handleUploadExtracted}
+        onPasted={(text, j) => {
+          setSourceText(text);
+          setJurisdiction(j);
+          analyzeText();
+        }}
+        defaultJurisdiction={jurisdiction}
+      />
     </>
   );
 };
