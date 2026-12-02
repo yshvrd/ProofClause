@@ -289,4 +289,20 @@ def _check_rule(rule, clause: Clause, jurisdiction: Jurisdiction) -> dict[str, A
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    mcp.run()
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--transport",
+        choices=["stdio", "sse"],
+        default="stdio",
+        help="Transport protocol. Use 'sse' for Docker/network deployments.",
+    )
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8001)
+    args = parser.parse_args()
+
+    if args.transport == "sse":
+        mcp.run("sse", host=args.host, port=args.port)
+    else:
+        mcp.run("stdio")

@@ -1,0 +1,42 @@
+# Virtual environments
+.venv
+venv
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Git
+.git
+.gitignore
+
+# IDE
+.kiro
+.idea
+*.swp
+*.swo
+
+# Testing
+.pytest_cache
+.hypothesis
+.coverage
+htmlcov
+
+# Build artifacts
+build
+dist
+*.egg-info
+.eggs
+
+# Node modules (will be installed in container)
+node_modules
+
+# Logs
+*.log
+logs
+
+# Docker files (not needed in containers)
+docker-compose.yml
+Dockerfile
+*.dockerignore
