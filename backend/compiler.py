@@ -773,7 +773,11 @@ def _find_statute_id_for_clause(
     2. Derive from clause type + jurisdiction.
     3. Fall back to the first entry in statute_ids.
     """
-    # 1. Direct statute label in provided labels
+    # 1. Explicit AFA violation takes precedence (matches _explain_rich)
+    if any(lbl.endswith(".afa_required") for lbl in labels):
+        return "IND_RBI_AFA_15K"
+
+    # 2. Direct statute label in provided labels
     for label in labels:
         if label.startswith("s("):
             # Strip surrounding s( and ) to get the rule_id
@@ -824,6 +828,12 @@ def _statute_id_for(clause: Clause, jurisdiction: Jurisdiction | None) -> str | 
                 return "IND_ICA_S74"
     if isinstance(clause, R4Clause):
         if jurisdiction == "INDIA":
+            if (
+                clause.recurring_debit_amount is not None
+                and clause.recurring_debit_amount > Decimal("15000")
+                and not clause.afa_enabled
+            ):
+                return "IND_RBI_AFA_15K"
             return "IND_RBI_PREDEBIT_24H"
         if jurisdiction == "US_CA":
             return "US_FTC_NEGOPT"
