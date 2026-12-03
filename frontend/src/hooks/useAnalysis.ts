@@ -212,7 +212,8 @@ type Action =
   | { type: 'SET_CLAUSES'; payload: Clause[] }
   | { type: 'SET_SLIDER'; payload: Partial<SliderState> }
   | { type: 'SET_HIGHLIGHTING'; payload: RenderStatus }
-  | { type: 'SET_GRAPH_EDGES'; payload: RenderStatus };
+  | { type: 'SET_GRAPH_EDGES'; payload: RenderStatus }
+  | { type: 'SET_PDF_FILE'; payload: File | null };
 
 function initialState(): AnalysisState {
   return {
@@ -232,6 +233,7 @@ function initialState(): AnalysisState {
     graphEdges: 'ok',
     redlines: [],
     baselineClauses: [],
+    pdfFile: null,
   };
 }
 
@@ -311,6 +313,8 @@ function reducer(state: AnalysisState, action: Action): AnalysisState {
       return { ...state, highlighting: action.payload };
     case 'SET_GRAPH_EDGES':
       return { ...state, graphEdges: action.payload };
+    case 'SET_PDF_FILE':
+      return { ...state, pdfFile: action.payload };
     default:
       return state;
   }
@@ -329,6 +333,7 @@ export interface UseAnalysisReturn {
   resetSliders: () => void;
   setHighlighting: (s: RenderStatus) => void;
   setGraphEdges: (s: RenderStatus) => void;
+  setPdfFile: (f: File | null) => void;
 }
 
 export function useAnalysis(): UseAnalysisReturn {
@@ -455,6 +460,7 @@ export function useAnalysis(): UseAnalysisReturn {
   const loadPreset = useCallback(async (presetId: string) => {
     const preset = stateRef.current.presets.find((p) => p.id === presetId);
     const jurisdiction = preset?.jurisdiction ?? stateRef.current.jurisdiction;
+    dispatch({ type: 'SET_PDF_FILE', payload: null });
     dispatch({ type: 'SET_PRESET_ID', payload: presetId });
     dispatch({ type: 'SET_JURISDICTION', payload: jurisdiction });
     if (preset?.text) {
@@ -472,18 +478,7 @@ export function useAnalysis(): UseAnalysisReturn {
 
   const setJurisdiction = useCallback((j: Jurisdiction) => {
     dispatch({ type: 'SET_JURISDICTION', payload: j });
-    const { presetId, sourceText, clauses } = stateRef.current;
-    async function resubmit() {
-      try {
-        if (presetId) await runAnalyze({ preset_id: presetId, jurisdiction: j });
-        else if (sourceText.trim()) await runAnalyze({ text: sourceText, jurisdiction: j });
-        else if (clauses.length > 0) await runAnalyze({ clauses, jurisdiction: j });
-      } catch (err) {
-        dispatch({ type: 'SET_ERROR', payload: errMsg(err) });
-      }
-    }
-    resubmit();
-  }, [runAnalyze]);
+  }, []);
 
   const setSourceText = useCallback((t: string) => {
     dispatch({ type: 'SET_SOURCE_TEXT', payload: t });
@@ -537,6 +532,10 @@ export function useAnalysis(): UseAnalysisReturn {
     dispatch({ type: 'SET_GRAPH_EDGES', payload: s });
   }, []);
 
+  const setPdfFile = useCallback((f: File | null) => {
+    dispatch({ type: 'SET_PDF_FILE', payload: f });
+  }, []);
+
   return {
     state,
     setScreen,
@@ -548,6 +547,7 @@ export function useAnalysis(): UseAnalysisReturn {
     resetSliders,
     setHighlighting,
     setGraphEdges,
+    setPdfFile,
   };
 }
 

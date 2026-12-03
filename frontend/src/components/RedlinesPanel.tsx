@@ -11,6 +11,31 @@
 import React, { useCallback, useState } from 'react';
 import type { Jurisdiction, RedlineEntry, Verdict } from '../types';
 
+// ---- ASCII Sanitizer ----------------------------------------------------
+
+function toAscii(str: string): string {
+  if (!str) return str;
+  return str
+    // Smart quotes and dashes
+    .replace(/—/g, '-')       // em-dash
+    .replace(/–/g, '-')       // en-dash
+    // Symbols
+    .replace(/·/g, '|')       // middle dot
+    .replace(/×/g, 'x')       // multiplication
+    .replace(/§/g, 'Sec. ')   // section sign (with trailing space)
+    .replace(/₹/g, 'INR ')    // rupee (with trailing space)
+    // Checkmarks and symbols
+    .replace(/✗/g, '[FAIL]')
+    .replace(/✓/g, '[PASS]')
+    // Comparison operators
+    .replace(/≥/g, '>=')
+    .replace(/≤/g, '<=')
+    .replace(/≠/g, '!=')
+    // Strip any remaining non-ASCII printable characters
+    // Keep: tab (09), newline (0A), carriage return (0D), space-tilde (20-7E)
+    .replace(/[^\x09\x0A\x0D\x20-\x7E]/g, '');
+}
+
 interface RedlinesPanelProps {
   entries: RedlineEntry[];
   verdict: Verdict | null;
@@ -45,7 +70,7 @@ function formatMarkdown(
     entries.forEach((e) => {
       const checkbox = e.resolved ? '[x]' : '[ ]';
       const resolvedSuffix = e.resolved && e.resolved_value
-        ? ` → ${e.resolved_value} ✓`
+        ? ` → ${e.resolved_value} [PASS]`
         : '';
       const statuteLabel = e.statute_id ? ` · ${e.statute_id}` : '';
       const baselineLabel = e.baseline_value ? ` (was: ${e.baseline_value})` : '';
@@ -57,7 +82,7 @@ function formatMarkdown(
     });
   }
 
-  return lines.join('\n');
+  return toAscii(lines.join('\n'));
 }
 
 export const RedlinesPanel: React.FC<RedlinesPanelProps> = ({

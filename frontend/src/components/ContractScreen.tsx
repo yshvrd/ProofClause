@@ -37,12 +37,15 @@ interface ContractScreenProps {
   presets: PresetSummary[];
   sourceText: string;
   loading: boolean;
+  extracting?: boolean;
   onChangeText: (t: string) => void;
   onSelectPreset: (presetId: string) => void;
   onRunProof: () => void;
   onBackToCountry: () => void;
   selectedPresetId: string | null;
   error: string | null;
+  onExtractingChange?: (extracting: boolean) => void;
+  onPdfSelect?: (file: File | null) => void;
 }
 
 export const ContractScreen: React.FC<ContractScreenProps> = ({
@@ -56,28 +59,34 @@ export const ContractScreen: React.FC<ContractScreenProps> = ({
   onBackToCountry,
   selectedPresetId,
   error,
+  onExtractingChange,
+  onPdfSelect,
 }) => {
   const [dragOver, setDragOver] = useState(false);
-  const [extracting, setExtracting] = useState(false);
+  const [extractingLocal, setExtractingLocal] = useState(false);
   const [extractError, setExtractError] = useState<string | null>(null);
   const [fileBadge, setFileBadge] = useState<{ name: string; pages: number } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const handleFile = useCallback(async (file: File) => {
     setExtractError(null);
-    setExtracting(true);
+    setExtractingLocal(true);
+    onExtractingChange?.(true);
     setFileBadge(null);
     try {
       const result = await extractPdf(file);
       onChangeText(result.text);
       setFileBadge({ name: result.filename, pages: result.pages });
+      onPdfSelect?.(file);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to extract file';
       setExtractError(msg);
+      onPdfSelect?.(null);
     } finally {
-      setExtracting(false);
+      setExtractingLocal(false);
+      onExtractingChange?.(false);
     }
-  }, [onChangeText]);
+  }, [onChangeText, onExtractingChange, onPdfSelect]);
 
   const handleDrop = useCallback((e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -141,7 +150,7 @@ export const ContractScreen: React.FC<ContractScreenProps> = ({
               onClick={() => fileInputRef.current?.click()}
             >
               <div className="dropzone-label">
-                {extracting ? 'Extracting…' : '↓ Drop .pdf / .txt here'}
+                {extractingLocal ? 'Extracting…' : '↓ Drop .pdf / .txt here'}
               </div>
               <div className="dropzone-sub">or click to browse</div>
               <input
@@ -229,17 +238,37 @@ export const ContractScreen: React.FC<ContractScreenProps> = ({
 
         {/* Run proof CTA */}
         <div className="contract-screen-nav">
-          {loading && (
-            <span className="text-mono text-dim" style={{ fontSize: '0.8rem' }}>
-              Running Z3 proof…
-            </span>
+          {(loading || extractingLocal) && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <div
+                className="spinner"
+                style={{
+                  width: '16px',
+                  height: '16px',
+                  border: '2px solid var(--tx-muted)',
+                  borderTopColor: 'var(--tx-primary)',
+                  borderRadius: '50%',
+                  animation: 'spin 0.6s linear infinite',
+                }}
+                aria-hidden="true"
+              />
+              <span
+                className="text-mono text-dim"
+                style={{
+                  fontSize: '0.8rem',
+                  animation: loading || extractingLocal ? 'pulse 1.5s ease-in-out infinite' : 'none',
+                }}
+              >
+                {extractingLocal ? 'Extracting clauses…' : 'Extracting clauses & running Z3 formal proof…'}
+              </span>
+            </div>
           )}
           <button
             className="btn btn-primary intro-cta-btn"
             onClick={onRunProof}
-            disabled={!canRunProof}
+            disabled={!canRunProof || loading || extractingLocal}
           >
-            {loading ? '…' : 'Run Formal Proof →'}
+            {loading || extractingLocal ? '…' : 'Run Formal Proof →'}
           </button>
         </div>
 

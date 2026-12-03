@@ -175,4 +175,6 @@ export interface AnalysisState {
   redlines: RedlineEntry[];
   /** Original clause values captured at first analyze (for diff display) */
   baselineClauses: Clause[];
+  /** Uploaded PDF file (if any) for preview on Verdict screen */
+  pdfFile: File | null;
 }

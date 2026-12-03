@@ -3,7 +3,7 @@
  * 46% ContractDoc | 54% right column (Verdict Summary, Proof+Slider Cards, Redlines).
  */
 
-import React, { useMemo } from 'react';
+import React, { useMemo, useEffect, useRef, useState } from 'react';
 import { ContractDoc } from './ContractDoc';
 import { RedlinesPanel } from './RedlinesPanel';
 import type {
@@ -46,6 +46,12 @@ const CLAUSE_META: Record<string, { title: string }> = {
   R4: { title: 'Auto-Renewal' },
   R5: { title: 'Liability Cap' },
   R6: { title: 'Uptime SLA' },
+};
+
+const JURI_LABELS: Record<Jurisdiction, string> = {
+  INDIA: 'India',
+  US_CA: 'US/CA',
+  INTERNAL: 'Internal',
 };
 
 function clauseTitle(id: string): string {
@@ -132,6 +138,102 @@ function buildKpis(
   return kpis.slice(0, 3);
 }
 
+// ---- DocumentPreview (Original PDF View) -------------------------------
+
+interface DocumentPreviewProps {
+  pdfFile: File;
+  verdict: Verdict | null;
+  jurisdiction: Jurisdiction;
+  onShowText: () => void;
+}
+
+const DocumentPreview: React.FC<DocumentPreviewProps> = ({
+  pdfFile,
+  verdict,
+  jurisdiction,
+  onShowText,
+}) => {
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const isUnsat = verdict?.status === 'UNSAT';
+  const conflictCount = verdict?.conflicting_clause_ids.length ?? 0;
+
+  useEffect(() => {
+    const url = URL.createObjectURL(pdfFile);
+    setBlobUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+      setBlobUrl(null);
+    };
+  }, [pdfFile]);
+
+  return (
+    <div
+      className="contract-sheet"
+      style={{ display: 'flex', flexDirection: 'column', height: '100%' }}
+    >
+      <div className="contract-sheet-header">
+        <div
+          className="contract-sheet-title"
+          style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+        >
+          {pdfFile.name}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+          <button type="button" className="juri-btn" onClick={onShowText}>
+            Highlighted Text
+          </button>
+          <span
+            className="juri-btn active"
+            title="Jurisdiction locked for custom uploads"
+            style={{ cursor: 'default' }}
+          >
+            {JURI_LABELS[jurisdiction]}
+          </span>
+        </div>
+      </div>
+
+      {verdict && (
+        <div
+          style={{
+            padding: '7px 18px',
+            background: isUnsat ? 'rgba(220, 38, 38, 0.08)' : 'rgba(5, 150, 105, 0.08)',
+            borderBottom: `2px solid ${isUnsat ? '#DC2626' : '#059669'}`,
+            fontFamily: 'var(--mono)',
+            fontSize: '0.7rem',
+            fontWeight: 700,
+            color: isUnsat ? '#DC2626' : '#059669',
+            letterSpacing: '0.06em',
+          }}
+        >
+          {isUnsat
+            ? `[UNSAT] — ${conflictCount} VIOLATION${conflictCount === 1 ? '' : 'S'} DETECTED`
+            : '[SAT] — ALL CLAUSES PROVEN SOUND'}
+        </div>
+      )}
+
+      <div style={{ flex: 1, minHeight: 650, overflow: 'hidden' }}>
+        {blobUrl ? (
+          <iframe
+            ref={iframeRef}
+            src={`${blobUrl}#toolbar=0&navpanes=0&view=FitH`}
+            style={{
+              width: '100%',
+              height: '100%',
+              minHeight: 650,
+              border: 'none',
+              display: 'block',
+            }}
+            title="PDF Preview"
+          />
+        ) : (
+          <div style={{ padding: '20px', color: 'var(--tx-muted)' }}>Loading PDF…</div>
+        )}
+      </div>
+    </div>
+  );
+};
+
 // ---- Single Clause proof+slider card -----------------------------------
 
 interface ClauseCardProps {
@@ -170,12 +272,21 @@ const ClauseProofCard: React.FC<ClauseCardProps> = ({
     if (!clause) return null;
     if (clause.type === 'R1') {
       const rent = Number(clause.monthly_rent);
-      const multiplier = clause.residential ? (jurisdiction === 'INDIA' ? 2 : 1) : (jurisdiction === 'INDIA' ? 6 : 1);
+      const multiplier = clause.residential
+        ? jurisdiction === 'INDIA'
+          ? 2
+          : 1
+        : jurisdiction === 'INDIA'
+          ? 6
+          : 1;
       const cap = rent * multiplier;
-      const dep = cxValues['deposit_amount'] !== undefined ? Number(cxValues['deposit_amount']) : sliders.deposit_amount;
+      const dep =
+        cxValues['deposit_amount'] !== undefined
+          ? Number(cxValues['deposit_amount'])
+          : sliders.deposit_amount;
       const op = dep > cap ? '>' : '≤';
-      const verdict = dep > cap ? 'UNSAT' : 'SAT';
-      return `${fmtMoney(dep, currency)} ${op} ${fmtMoney(cap, currency)} cap → ${verdict}`;
+      const status = dep > cap ? 'UNSAT' : 'SAT';
+      return `${fmtMoney(dep, currency)} ${op} ${fmtMoney(cap, currency)} cap → ${status}`;
     }
     if (clause.type === 'R2') {
       const rate = Number(clause.daily_accrual_rate);
@@ -184,47 +295,55 @@ const ClauseProofCard: React.FC<ClauseCardProps> = ({
       if (capAmt === null && clause.late_fee_cap_pct && clause.base_amount) {
         capAmt = (Number(clause.late_fee_cap_pct) / 100) * Number(clause.base_amount);
       }
-      // Use counterexample days_late if available, otherwise current slider value
-      const days_late = cxValues['days_late'] !== undefined ? Number(cxValues['days_late']) : sliders.days_late;
+      const days_late =
+        cxValues['days_late'] !== undefined
+          ? Number(cxValues['days_late'])
+          : sliders.days_late;
       const accrued = rate * days_late;
       if (capAmt === null) {
         return `${fmtMoney(rate, currency)}/day (no cap) → ${isConflict ? 'UNSAT' : 'SAT'}`;
       }
       const op = accrued > capAmt ? '>' : '≤';
-      const verdict = accrued > capAmt ? 'UNSAT' : 'SAT';
-      return `${fmtMoney(rate, currency)}/day × Day ${days_late} = ${fmtMoney(accrued, currency)} ${op} ${fmtMoney(capAmt, currency)} → ${verdict}`;
+      const status = accrued > capAmt ? 'UNSAT' : 'SAT';
+      return `${fmtMoney(rate, currency)}/day × Day ${days_late} = ${fmtMoney(accrued, currency)} ${op} ${fmtMoney(capAmt, currency)} → ${status}`;
     }
     if (clause.type === 'R3') {
       const a = sliders.party_a_notice_days;
       const b = sliders.party_b_notice_days;
       const op = a !== b ? '≠' : '=';
-      const verdict = a !== b ? 'UNSAT' : 'SAT';
-      return `Party A ${fmtDays(a)} ${op} Party B ${fmtDays(b)} → ${verdict}`;
+      const status = a !== b ? 'UNSAT' : 'SAT';
+      return `Party A ${fmtDays(a)} ${op} Party B ${fmtDays(b)} → ${status}`;
     }
     if (clause.type === 'R6') {
       const uptime = Number(clause.uptime_percent);
       const allowed = (1 - uptime / 100) * 43200;
       const excluded = Number(clause.excluded_maintenance_minutes);
       const op = excluded > allowed ? '>' : '≤';
-      const verdict = excluded > allowed ? 'UNSAT' : 'SAT';
-      return `${Math.round(excluded)} min excl. ${op} ${Math.round(allowed)} min budget → ${verdict}`;
+      const status = excluded > allowed ? 'UNSAT' : 'SAT';
+      return `${Math.round(excluded)} min excl. ${op} ${Math.round(allowed)} min budget → ${status}`;
     }
     return null;
-  }, [clause, jurisdiction, currency, sliders, verdict, isConflict]);
+  }, [clause, jurisdiction, currency, sliders, cxValues, isConflict]);
 
   // Build slider config
   const sliderConfig = useMemo(() => {
     if (!clause) return null;
     if (clause.type === 'R1') {
       const rent = Number(clause.monthly_rent);
-      const multiplier = clause.residential ? (jurisdiction === 'INDIA' ? 2 : 1) : (jurisdiction === 'INDIA' ? 6 : 1);
+      const multiplier = clause.residential
+        ? jurisdiction === 'INDIA'
+          ? 2
+          : 1
+        : jurisdiction === 'INDIA'
+          ? 6
+          : 1;
       const cap = rent * multiplier;
       const dep = Number(clause.deposit_amount);
       return {
         key: 'deposit_amount' as const,
         label: 'Security Deposit',
-        min: Math.max(0, Math.round(dep * 0.3 / 10000) * 10000),
-        max: Math.round(dep * 1.8 / 10000) * 10000 || dep + 300000,
+        min: Math.max(0, Math.round((dep * 0.3) / 10000) * 10000),
+        max: Math.round((dep * 1.8) / 10000) * 10000 || dep + 300000,
         step: 10000,
         format: (v: number) => fmtMoney(v, currency),
         hint: `Legal cap: ${fmtMoney(cap, currency)}`,
@@ -238,16 +357,17 @@ const ClauseProofCard: React.FC<ClauseCardProps> = ({
       if (capAmt === null && clause.late_fee_cap_pct && clause.base_amount) {
         capAmt = (Number(clause.late_fee_cap_pct) / 100) * Number(clause.base_amount);
       }
-      
-      // Unbounded penalty: no cap specified, no slider needed
+
       if (capAmt === null) {
         return null;
       }
-      
-      // Use counterexample days_late for breach hint if available
-      const breachDay = cxValues['days_late'] !== undefined 
-        ? Number(cxValues['days_late'])
-        : (rate > 0 ? Math.floor(capAmt / rate) + 1 : 30);
+
+      const breachDay =
+        cxValues['days_late'] !== undefined
+          ? Number(cxValues['days_late'])
+          : rate > 0
+            ? Math.floor(capAmt / rate) + 1
+            : 30;
       return {
         key: 'days_late' as const,
         label: 'Days Payment Late',
@@ -284,7 +404,7 @@ const ClauseProofCard: React.FC<ClauseCardProps> = ({
       ];
     }
     return null;
-  }, [clause, jurisdiction, currency]);
+  }, [clause, jurisdiction, currency, cxValues]);
 
   const sliderConfigs = Array.isArray(sliderConfig)
     ? sliderConfig
@@ -293,10 +413,7 @@ const ClauseProofCard: React.FC<ClauseCardProps> = ({
       : [];
 
   return (
-    <div
-      className={`clause-proof-card ${variant}`}
-      id={`proof-card-${clauseId}`}
-    >
+    <div className={`clause-proof-card ${variant}`} id={`proof-card-${clauseId}`}>
       <div className="clause-card-header">
         <div className="clause-card-left">
           <span className="clause-num">{String(num).padStart(2, '0')}</span>
@@ -306,20 +423,14 @@ const ClauseProofCard: React.FC<ClauseCardProps> = ({
           <span className={`clause-status-pill ${variant}`}>
             {isConflict ? 'VIOLATION' : 'PASS'}
           </span>
-          {statuteId && (
-            <span className="statute-badge">{statuteId}</span>
-          )}
+          {statuteId && <span className="statute-badge">{statuteId}</span>}
         </div>
       </div>
 
       <div className="clause-card-body">
         <p className="clause-explanation">{explanation}</p>
 
-        {equation && (
-          <div className={`clause-equation ${variant}`}>
-            {equation}
-          </div>
-        )}
+        {equation && <div className={`clause-equation ${variant}`}>{equation}</div>}
 
         {sliderConfigs.map((cfg) => {
           const val = sliders[cfg.currentKey] as number;
@@ -330,9 +441,7 @@ const ClauseProofCard: React.FC<ClauseCardProps> = ({
                   <div className="slider-label">{cfg.label}</div>
                   <div className="slider-hint">{cfg.hint}</div>
                 </div>
-                <div className={`slider-current ${variant}`}>
-                  {cfg.format(val)}
-                </div>
+                <div className={`slider-current ${variant}`}>{cfg.format(val)}</div>
               </div>
               <input
                 type="range"
@@ -362,6 +471,7 @@ interface VerdictScreenProps {
   verdict: Verdict | null;
   jurisdiction: Jurisdiction;
   sourceText: string;
+  pdfFile: File | null;
   presetName: string;
   sliders: SliderState;
   baselineClauses: Clause[];
@@ -379,6 +489,7 @@ export const VerdictScreen: React.FC<VerdictScreenProps> = ({
   verdict,
   jurisdiction,
   sourceText,
+  pdfFile,
   presetName,
   sliders,
   baselineClauses,
@@ -389,6 +500,12 @@ export const VerdictScreen: React.FC<VerdictScreenProps> = ({
   onJurisdictionChange,
   onHighlightingStatus,
 }) => {
+  const [showPdf, setShowPdf] = useState(false);
+
+  useEffect(() => {
+    setShowPdf(false);
+  }, [pdfFile]);
+
   const currency = detectCurrency(verdict, jurisdiction);
   const isUnsat = verdict?.status === 'UNSAT';
   const conflictCount = verdict?.conflicting_clause_ids.length ?? 0;
@@ -431,24 +548,36 @@ export const VerdictScreen: React.FC<VerdictScreenProps> = ({
   }, [verdict, baselineClauses, conflictSet]);
 
   // Disclaimer
-  const disclaimer = jurisdiction === 'INDIA'
-    ? 'Tenancy is a state subject in India. The Model Tenancy Act 2021 applies only where enacted by the respective state legislature.'
-    : jurisdiction === 'US_CA'
-      ? 'Analysis based on California law. Laws differ across US states; consult a licensed attorney.'
-      : 'Internal logic mode: no country statutes applied. Mathematical constraints only.';
+  const disclaimer =
+    jurisdiction === 'INDIA'
+      ? 'Tenancy is a state subject in India. The Model Tenancy Act 2021 applies only where enacted by the respective state legislature.'
+      : jurisdiction === 'US_CA'
+        ? 'Analysis based on California law. Laws differ across US states; consult a licensed attorney.'
+        : 'Internal logic mode: no country statutes applied. Mathematical constraints only.';
 
   return (
     <div className="verdict-screen">
       {/* Left column — 46% */}
       <div className="verdict-col-left">
-        <ContractDoc
-          text={sourceText}
-          title={presetName || 'Contract'}
-          verdict={verdict}
-          jurisdiction={jurisdiction}
-          onJurisdictionChange={onJurisdictionChange}
-          onHighlightingStatus={onHighlightingStatus}
-        />
+        {pdfFile && showPdf ? (
+          <DocumentPreview
+            pdfFile={pdfFile}
+            verdict={verdict}
+            jurisdiction={jurisdiction}
+            onShowText={() => setShowPdf(false)}
+          />
+        ) : (
+          <ContractDoc
+            text={sourceText}
+            title={presetName || pdfFile?.name || 'Contract'}
+            verdict={verdict}
+            jurisdiction={jurisdiction}
+            onJurisdictionChange={onJurisdictionChange}
+            onHighlightingStatus={onHighlightingStatus}
+            isJurisdictionLocked={!presetName && (sourceText.length > 0 || pdfFile !== null)}
+            onShowPdf={pdfFile ? () => setShowPdf(true) : undefined}
+          />
+        )}
       </div>
 
       {/* Right column — 54% */}
@@ -469,7 +598,7 @@ export const VerdictScreen: React.FC<VerdictScreenProps> = ({
               <div className="verdict-label">
                 <div className="verdict-title">
                   {isUnsat
-                    ? `${conflictCount} Clause${conflictCount !== 1 ? 's' : ''} Fail Proof`
+                    ? `${conflictCount} Clause${conflictCount === 1 ? ' Fails' : 's Fail'} Proof`
                     : 'All Clauses Proven Sound'}
                 </div>
                 <span className={`verdict-pill ${isUnsat ? 'unsat' : 'sat'}`}>
@@ -520,18 +649,32 @@ export const VerdictScreen: React.FC<VerdictScreenProps> = ({
 
         {/* Redlines panel */}
         {!loading && (
-          <RedlinesPanel
-            entries={redlines}
-            verdict={verdict}
-            jurisdiction={jurisdiction}
-            contractName={presetName || 'Contract'}
-          />
+          <>
+            {isUnsat && (
+              <RedlinesPanel
+                entries={redlines}
+                verdict={verdict}
+                jurisdiction={jurisdiction}
+                contractName={presetName || 'Contract'}
+              />
+            )}
+            {!isUnsat && (
+              <div
+                style={{
+                  padding: '20px 18px',
+                  fontFamily: 'var(--mono)',
+                  fontSize: '0.65rem',
+                  color: 'var(--tx-muted)',
+                }}
+              >
+                No redlines required — all clauses verified.
+              </div>
+            )}
+          </>
         )}
 
         {/* Disclaimer footnote */}
-        {!loading && (
-          <div className="disclaimer-footnote">{disclaimer}</div>
-        )}
+        {!loading && <div className="disclaimer-footnote">{disclaimer}</div>}
       </div>
     </div>
   );

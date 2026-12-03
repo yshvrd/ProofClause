@@ -966,6 +966,13 @@ p  { line-height: 1.6; color: var(--tx-secondary); }
   color: var(--tx);
 }
 
+.juri-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  background: var(--card);
+  color: var(--tx-muted);
+}
+
 .contract-sheet-body {
   padding: 28px;
   font-family: var(--sans);
@@ -1469,6 +1476,11 @@ input[type="range"].verified::-webkit-slider-thumb {
 
 @keyframes spin {
   to { transform: rotate(360deg); }
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.5; }
 }
 
 .loading-label {

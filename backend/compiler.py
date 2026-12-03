@@ -820,7 +820,11 @@ def _statute_id_for(clause: Clause, jurisdiction: Jurisdiction | None) -> str | 
             return "US_CA_CIV_RES_DEPOSIT" if clause.residential else None
     if isinstance(clause, R2Clause):
         if jurisdiction == "INDIA":
-            if clause.escalates_after_default:
+            if (
+                clause.escalates_after_default
+                and clause.escalated_rate is not None
+                and clause.escalated_rate > Decimal("2") * clause.daily_accrual_rate
+            ):
                 return "IND_ICA_S74"
             if clause.late_fee_cap is None and not (
                 clause.late_fee_cap_pct is not None and clause.base_amount is not None

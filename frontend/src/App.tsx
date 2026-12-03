@@ -143,6 +143,7 @@ const App: React.FC = () => {
     slideAndSimulate,
     resetSliders,
     setHighlighting,
+    setPdfFile,
   } = useAnalysis();
 
   const {
@@ -159,9 +160,11 @@ const App: React.FC = () => {
     simulateMs,
     redlines,
     baselineClauses,
+    pdfFile,
   } = state;
 
   const [dark, toggleDark] = useDarkMode();
+  const [extracting, setExtracting] = useState(false);
 
   // Derive preset name for display
   const presetName =
@@ -235,12 +238,15 @@ const App: React.FC = () => {
           presets={presets}
           sourceText={sourceText}
           loading={loading}
+          extracting={extracting}
           onChangeText={setSourceText}
           onSelectPreset={handleSelectPreset}
           onRunProof={handleRunProof}
           onBackToCountry={() => setScreen(1)}
           selectedPresetId={presetId}
           error={error}
+          onExtractingChange={setExtracting}
+          onPdfSelect={setPdfFile}
         />
       )}
 
@@ -249,6 +255,7 @@ const App: React.FC = () => {
           verdict={verdict}
           jurisdiction={jurisdiction}
           sourceText={sourceText}
+          pdfFile={pdfFile}
           presetName={presetName}
           sliders={sliders}
           baselineClauses={baselineClauses}
