@@ -838,10 +838,13 @@ def _statute_id_for(clause: Clause, jurisdiction: Jurisdiction | None) -> str | 
                 and not clause.afa_enabled
             ):
                 return "IND_RBI_AFA_15K"
-            return "IND_RBI_PREDEBIT_24H"
+            if clause.pre_debit_notice_hours is not None and clause.pre_debit_notice_hours < 24:
+                return "IND_RBI_PREDEBIT_24H"
+            return None
         if jurisdiction == "US_CA":
-            return "US_FTC_NEGOPT"
-    return None
+            if not (clause.cancellation_mechanism and clause.cancellation_mechanism.strip()):
+                return "US_FTC_NEGOPT"
+            return None
 
 
 # ---------------------------------------------------------------------------

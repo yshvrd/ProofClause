@@ -320,7 +320,11 @@ def _statute_id_for(clause: Clause, jurisdiction: Jurisdiction) -> str | None:
     if isinstance(clause, R1Clause) and jurisdiction == "US_CA":
         return "US_CA_CIV_RES_DEPOSIT" if clause.residential else None
     if isinstance(clause, R2Clause) and jurisdiction == "INDIA":
-        if clause.escalates_after_default:
+        if (
+            clause.escalates_after_default
+            and clause.escalated_rate is not None
+            and clause.escalated_rate > Decimal("2") * clause.daily_accrual_rate
+        ):
             return "IND_ICA_S74"
         if clause.late_fee_cap is None and not (
             clause.late_fee_cap_pct is not None and clause.base_amount is not None
@@ -328,9 +332,19 @@ def _statute_id_for(clause: Clause, jurisdiction: Jurisdiction) -> str | None:
             return "IND_ICA_S74"
         return None
     if isinstance(clause, R4Clause) and jurisdiction == "INDIA":
-        return "IND_RBI_PREDEBIT_24H"
+        if (
+            clause.recurring_debit_amount is not None
+            and clause.recurring_debit_amount > Decimal("15000")
+            and not clause.afa_enabled
+        ):
+            return "IND_RBI_AFA_15K"
+        if clause.pre_debit_notice_hours is not None and clause.pre_debit_notice_hours < 24:
+            return "IND_RBI_PREDEBIT_24H"
+        return None
     if isinstance(clause, R4Clause) and jurisdiction == "US_CA":
-        return "US_FTC_NEGOPT"
+        if not (clause.cancellation_mechanism and clause.cancellation_mechanism.strip()):
+            return "US_FTC_NEGOPT"
+        return None
     return None
 
 
@@ -345,33 +359,59 @@ def _explain_sim(
         if multiplier is not None:
             cap = multiplier * clause.monthly_rent
             excess = dep - cap
-            stat = "IND_MTA_RES_DEPOSIT" if jurisdiction == "INDIA" else "US_CA_CIV_RES_DEPOSIT"
+            stat = (
+                ("IND_MTA_RES_DEPOSIT" if clause.residential else "IND_MTA_NONRES_DEPOSIT")
+                if jurisdiction == "INDIA"
+                else "US_CA_CIV_RES_DEPOSIT"
+            )
             return (
                 f"Clause {cid}: security deposit {sym}{dep:,.0f} exceeds the "
                 f"statutory cap {sym}{cap:,.0f} ({stat}) by {sym}{excess:,.0f}."
+            )
+        if clause.multiplier is not None:
+            cap = clause.multiplier * clause.monthly_rent
+            excess = dep - cap
+            return (
+                f"Clause {cid}: security deposit {sym}{dep:,.0f} exceeds the "
+                f"contractual {clause.multiplier:g}× cap {sym}{cap:,.0f} by {sym}{excess:,.0f}."
             )
         return f"Clause {cid}: security deposit exceeds the contractual multiplier cap."
 
     if isinstance(clause, R2Clause):
         rate = clause.daily_accrual_rate
-        cap = clause.late_fee_cap
+        if clause.late_fee_cap is not None:
+            cap: Decimal | None = clause.late_fee_cap
+        elif clause.late_fee_cap_pct is not None and clause.base_amount is not None:
+            cap = clause.late_fee_cap_pct / Decimal("100") * clause.base_amount
+        else:
+            cap = None
+
         if cap is None:
-            # Unbounded penalty: no cap specified
-            days = merged.get("days_late", Decimal("30"))
             return (
                 f"Clause {cid}: open-ended daily penalty of {sym}{rate:,.2f}/day has no upper cap — "
                 f"violates Indian Contract Act §74 reasonableness limits (IND_ICA_S74)."
             )
-        # Resolve percentage-based cap
-        if cap == Decimal("0") and clause.late_fee_cap_pct is not None and clause.base_amount is not None:
-            cap = clause.late_fee_cap_pct / Decimal("100") * clause.base_amount
+
         days = merged.get("days_late", Decimal("30"))
         overcharge = rate * days - cap
-        return (
-            f"Clause {cid}: daily accrual {sym}{rate:,.2f}/day × {days:,.0f} days = "
-            f"{sym}{rate * days:,.2f} exceeds the late-fee cap {sym}{cap:,.2f} "
-            f"(overcharge: {sym}{overcharge:,.2f})."
-        )
+        if overcharge > Decimal("0"):
+            return (
+                f"Clause {cid}: daily accrual {sym}{rate:,.2f}/day × {days:,.0f} days = "
+                f"{sym}{rate * days:,.2f} exceeds the late-fee cap {sym}{cap:,.2f} "
+                f"(overcharge: {sym}{overcharge:,.2f})."
+            )
+        if (
+            jurisdiction == "INDIA"
+            and clause.escalates_after_default
+            and clause.escalated_rate is not None
+            and clause.escalated_rate > Decimal("2") * rate
+        ):
+            return (
+                f"Clause {cid}: escalated rate {sym}{clause.escalated_rate:,.2f}/day after default is "
+                f"more than 2× the base rate {sym}{rate:,.2f}/day — potentially punitive "
+                f"under Indian Contract Act 1872 §74 (IND_ICA_S74)."
+            )
+        return f"Clause {cid}: late-fee constraint violated."
 
     if isinstance(clause, R3Clause):
         pa = merged.get("party_a_notice_days", Decimal(str(clause.party_a_notice_days)))
@@ -387,7 +427,28 @@ def _explain_sim(
         )
 
     if isinstance(clause, R4Clause):
-        if not (clause.cancellation_mechanism and clause.cancellation_mechanism.strip()):
+        if (
+            jurisdiction == "INDIA"
+            and clause.recurring_debit_amount is not None
+            and clause.recurring_debit_amount > Decimal("15000")
+            and not clause.afa_enabled
+        ):
+            return (
+                f"Clause {cid}: recurring debit ₹{clause.recurring_debit_amount:,.0f} exceeds ₹15,000 "
+                f"without Additional Factor of Authentication (IND_RBI_AFA_15K)."
+            )
+        if (
+            jurisdiction == "INDIA"
+            and clause.pre_debit_notice_hours is not None
+            and clause.pre_debit_notice_hours < 24
+        ):
+            return (
+                f"Clause {cid}: pre-debit notice {clause.pre_debit_notice_hours}h < 24h minimum — "
+                f"violates RBI E-mandate Framework 2026 (IND_RBI_PREDEBIT_24H)."
+            )
+        if jurisdiction == "US_CA" and not (
+            clause.cancellation_mechanism and clause.cancellation_mechanism.strip()
+        ):
             return (
                 f"Clause {cid}: auto-renewal lacks a cancellation mechanism "
                 f"(FTC negative-option rule)."
@@ -397,7 +458,7 @@ def _explain_sim(
     if isinstance(clause, R5Clause):
         return (
             f"Clause {cid}: uncapped indemnity obligation contradicts the "
-            f"aggregate liability cap of {clause.aggregate_liability_cap:,.0f}."
+            f"aggregate liability cap of {sym}{clause.aggregate_liability_cap:,.0f}."
         )
 
     if isinstance(clause, R6Clause):
@@ -410,7 +471,6 @@ def _explain_sim(
         )
 
     return f"Clause {cid}: contradiction detected."
-
 
 # ---------------------------------------------------------------------------
 # Disclaimers

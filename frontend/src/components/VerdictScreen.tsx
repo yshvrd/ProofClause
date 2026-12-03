@@ -3,7 +3,7 @@
  * 46% ContractDoc | 54% right column (Verdict Summary, Proof+Slider Cards, Redlines).
  */
 
-import React, { useMemo, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ContractDoc } from './ContractDoc';
 import { RedlinesPanel } from './RedlinesPanel';
 import type {
@@ -17,10 +17,8 @@ import type {
 
 // ---- Currency helpers ---------------------------------------------------
 
-function detectCurrency(_verdict: Verdict | null, jurisdiction: Jurisdiction): 'INR' | 'USD' {
-  if (jurisdiction === 'US_CA') return 'USD';
-  if (jurisdiction === 'INTERNAL') return 'INR';
-  return 'INR';
+function detectCurrency(jurisdiction: Jurisdiction): 'INR' | 'USD' {
+  return jurisdiction === 'US_CA' ? 'USD' : 'INR';
 }
 
 function fmtRupee(n: number): string {
@@ -32,9 +30,25 @@ function fmtDollar(n: number): string {
 function fmtMoney(n: number, currency: 'INR' | 'USD'): string {
   return currency === 'INR' ? fmtRupee(n) : fmtDollar(n);
 }
+function fmtMoneyExact(n: number, currency: 'INR' | 'USD'): string {
+  const rounded = Math.round(n * 100) / 100;
+  const isInt = Number.isInteger(rounded);
+  const sym = currency === 'INR' ? '₹' : '$';
+  const locale = currency === 'INR' ? 'en-IN' : 'en-US';
+  return `${sym}${rounded.toLocaleString(locale, {
+    minimumFractionDigits: isInt ? 0 : 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
 function fmtDays(n: number): string {
   const r = Math.round(n);
   return `${r} day${r !== 1 ? 's' : ''}`;
+}
+
+function r1Multiplier(c: Extract<Clause, { type: 'R1' }>, jurisdiction: Jurisdiction): number {
+  if (jurisdiction === 'INDIA') return c.residential ? 2 : 6;
+  if (jurisdiction === 'US_CA' && c.residential) return 1;
+  return c.multiplier != null ? Number(c.multiplier) : 1;
 }
 
 // ---- Clause metadata ----------------------------------------------------
@@ -71,7 +85,6 @@ function buildKpis(
   verdict: Verdict,
   sliders: SliderState,
   currency: 'INR' | 'USD',
-  _baselineClauses: Clause[],
 ): KpiBlock[] {
   const cx = verdict.counterexample?.values ?? {};
   const kpis: KpiBlock[] = [];
@@ -90,6 +103,13 @@ function buildKpis(
       value: fmtMoney(cap, currency),
       variant: 'neutral',
     });
+    if (dep > cap) {
+      kpis.push({
+        label: 'Deposit Excess',
+        value: fmtMoney(dep - cap, currency),
+        variant: 'unsat',
+      });
+    }
   } else if (cx['deposit_amount'] != null) {
     kpis.push({
       label: 'Deposit',
@@ -98,10 +118,10 @@ function buildKpis(
     });
   }
 
-  // R2 — Overcharge
+  // R2 — Late fee overcharge
   if (cx['overcharge'] != null && Number(cx['overcharge']) > 0) {
     kpis.push({
-      label: 'Overcharge',
+      label: 'Late Fee Overcharge',
       value: fmtMoney(Number(cx['overcharge']), currency),
       variant: 'unsat',
     });
@@ -117,7 +137,7 @@ function buildKpis(
     }
   }
 
-  // Downtime
+  // R6 — Downtime overage
   if (cx['overage_minutes'] != null && Number(cx['overage_minutes']) > 0) {
     kpis.push({
       label: 'Downtime Overage',
@@ -246,7 +266,6 @@ interface ClauseCardProps {
   jurisdiction: Jurisdiction;
   currency: 'INR' | 'USD';
   sliders: SliderState;
-  verdict: Verdict | null;
   onSlide: (overrides: Partial<SliderState>) => void;
 }
 
@@ -260,59 +279,50 @@ const ClauseProofCard: React.FC<ClauseCardProps> = ({
   jurisdiction,
   currency,
   sliders,
-  verdict,
   onSlide,
 }) => {
-  const cxValues = verdict?.counterexample?.values ?? {};
   const title = clauseTitle(clauseId);
   const variant = isConflict ? 'violation' : 'verified';
 
-  // Build equation string from counterexample values + current slider values
+  // Build equation string from current slider values
   const equation = useMemo(() => {
     if (!clause) return null;
     if (clause.type === 'R1') {
-      const rent = Number(clause.monthly_rent);
-      const multiplier = clause.residential
-        ? jurisdiction === 'INDIA'
-          ? 2
-          : 1
-        : jurisdiction === 'INDIA'
-          ? 6
-          : 1;
-      const cap = rent * multiplier;
-      const dep =
-        cxValues['deposit_amount'] !== undefined
-          ? Number(cxValues['deposit_amount'])
-          : sliders.deposit_amount;
+      const cap = Number(clause.monthly_rent) * r1Multiplier(clause, jurisdiction);
+      const dep = sliders.deposit_amount;
       const op = dep > cap ? '>' : '≤';
       const status = dep > cap ? 'UNSAT' : 'SAT';
       return `${fmtMoney(dep, currency)} ${op} ${fmtMoney(cap, currency)} cap → ${status}`;
     }
     if (clause.type === 'R2') {
       const rate = Number(clause.daily_accrual_rate);
-      const cap = clause.late_fee_cap !== null ? Number(clause.late_fee_cap) : null;
-      let capAmt = cap;
+      let capAmt = clause.late_fee_cap !== null ? Number(clause.late_fee_cap) : null;
       if (capAmt === null && clause.late_fee_cap_pct && clause.base_amount) {
         capAmt = (Number(clause.late_fee_cap_pct) / 100) * Number(clause.base_amount);
       }
-      const days_late =
-        cxValues['days_late'] !== undefined
-          ? Number(cxValues['days_late'])
-          : sliders.days_late;
-      const accrued = rate * days_late;
       if (capAmt === null) {
-        return `${fmtMoney(rate, currency)}/day (no cap) → ${isConflict ? 'UNSAT' : 'SAT'}`;
+        return `${fmtMoneyExact(rate, currency)}/day (no cap) → ${isConflict ? 'UNSAT' : 'SAT'}`;
       }
+      const daysLate = sliders.days_late;
+      const accrued = Math.round(rate * daysLate * 100) / 100;
       const op = accrued > capAmt ? '>' : '≤';
-      const status = accrued > capAmt ? 'UNSAT' : 'SAT';
-      return `${fmtMoney(rate, currency)}/day × Day ${days_late} = ${fmtMoney(accrued, currency)} ${op} ${fmtMoney(capAmt, currency)} → ${status}`;
+      const status = accrued > capAmt || isConflict ? 'UNSAT' : 'SAT';
+      return `${fmtMoneyExact(rate, currency)}/day × Day ${daysLate} = ${fmtMoneyExact(accrued, currency)} ${op} ${fmtMoneyExact(capAmt, currency)} → ${status}`;
     }
     if (clause.type === 'R3') {
       const a = sliders.party_a_notice_days;
       const b = sliders.party_b_notice_days;
-      const op = a !== b ? '≠' : '=';
-      const status = a !== b ? 'UNSAT' : 'SAT';
-      return `Party A ${fmtDays(a)} ${op} Party B ${fmtDays(b)} → ${status}`;
+      const minDays = clause.minimum_notice_days;
+      const belowMin = minDays != null && (a < minDays || b < minDays);
+      if (clause.mutual_termination && a !== b) {
+        return `Party A ${fmtDays(a)} ≠ Party B ${fmtDays(b)} → UNSAT`;
+      }
+      if (belowMin && minDays != null) {
+        return `min(${fmtDays(a)}, ${fmtDays(b)}) < ${fmtDays(minDays)} floor → UNSAT`;
+      }
+      return clause.mutual_termination
+        ? `Party A ${fmtDays(a)} = Party B ${fmtDays(b)} → SAT`
+        : `Party A ${fmtDays(a)}, Party B ${fmtDays(b)} ≥ ${fmtDays(minDays ?? 0)} floor → SAT`;
     }
     if (clause.type === 'R6') {
       const uptime = Number(clause.uptime_percent);
@@ -323,51 +333,44 @@ const ClauseProofCard: React.FC<ClauseCardProps> = ({
       return `${Math.round(excluded)} min excl. ${op} ${Math.round(allowed)} min budget → ${status}`;
     }
     return null;
-  }, [clause, jurisdiction, currency, sliders, cxValues, isConflict]);
+  }, [clause, jurisdiction, currency, sliders, isConflict]);
 
   // Build slider config
   const sliderConfig = useMemo(() => {
     if (!clause) return null;
     if (clause.type === 'R1') {
-      const rent = Number(clause.monthly_rent);
-      const multiplier = clause.residential
-        ? jurisdiction === 'INDIA'
-          ? 2
-          : 1
-        : jurisdiction === 'INDIA'
-          ? 6
-          : 1;
-      const cap = rent * multiplier;
+      const cap = Number(clause.monthly_rent) * r1Multiplier(clause, jurisdiction);
       const dep = Number(clause.deposit_amount);
+      const upper = Math.max(dep, cap);
+      const rawStep = upper / 50;
+      const step =
+        rawStep >= 10000 ? 10000 :
+        rawStep >= 5000  ? 5000  :
+        rawStep >= 1000  ? 1000  :
+        rawStep >= 500   ? 500   :
+        rawStep >= 100   ? 100   :
+        rawStep >= 50    ? 50    : 10;
+      const max = Math.ceil((upper * 1.5) / step) * step;
       return {
         key: 'deposit_amount' as const,
         label: 'Security Deposit',
-        min: Math.max(0, Math.round((dep * 0.3) / 10000) * 10000),
-        max: Math.round((dep * 1.8) / 10000) * 10000 || dep + 300000,
-        step: 10000,
+        min: 0,
+        max,
+        step,
         format: (v: number) => fmtMoney(v, currency),
-        hint: `Legal cap: ${fmtMoney(cap, currency)}`,
+        hint: `${jurisdiction === 'INTERNAL' ? 'Contract cap' : 'Legal cap'}: ${fmtMoney(cap, currency)}`,
         currentKey: 'deposit_amount' as keyof SliderState,
       };
     }
     if (clause.type === 'R2') {
       const rate = Number(clause.daily_accrual_rate);
-      const cap = clause.late_fee_cap !== null ? Number(clause.late_fee_cap) : null;
-      let capAmt = cap;
+      let capAmt = clause.late_fee_cap !== null ? Number(clause.late_fee_cap) : null;
       if (capAmt === null && clause.late_fee_cap_pct && clause.base_amount) {
         capAmt = (Number(clause.late_fee_cap_pct) / 100) * Number(clause.base_amount);
       }
+      if (capAmt === null) return null;
 
-      if (capAmt === null) {
-        return null;
-      }
-
-      const breachDay =
-        cxValues['days_late'] !== undefined
-          ? Number(cxValues['days_late'])
-          : rate > 0
-            ? Math.floor(capAmt / rate) + 1
-            : 30;
+      const breachDay = rate > 0 ? Math.floor(capAmt / rate) + 1 : 30;
       return {
         key: 'days_late' as const,
         label: 'Days Payment Late',
@@ -380,6 +383,10 @@ const ClauseProofCard: React.FC<ClauseCardProps> = ({
       };
     }
     if (clause.type === 'R3') {
+      const minHint =
+        clause.minimum_notice_days != null
+          ? `Min ${clause.minimum_notice_days}d`
+          : '';
       return [
         {
           key: 'party_a_notice_days' as const,
@@ -388,7 +395,9 @@ const ClauseProofCard: React.FC<ClauseCardProps> = ({
           max: 120,
           step: 1,
           format: (v: number) => fmtDays(v),
-          hint: 'Set equal to Party B to satisfy',
+          hint: clause.mutual_termination
+            ? `Match Party B${minHint ? ` (${minHint})` : ''}`
+            : minHint || 'Notice period',
           currentKey: 'party_a_notice_days' as keyof SliderState,
         },
         {
@@ -398,13 +407,15 @@ const ClauseProofCard: React.FC<ClauseCardProps> = ({
           max: 120,
           step: 1,
           format: (v: number) => fmtDays(v),
-          hint: 'Set equal to Party A to satisfy',
+          hint: clause.mutual_termination
+            ? `Match Party A${minHint ? ` (${minHint})` : ''}`
+            : minHint || 'Notice period',
           currentKey: 'party_b_notice_days' as keyof SliderState,
         },
       ];
     }
     return null;
-  }, [clause, jurisdiction, currency, cxValues]);
+  }, [clause, jurisdiction, currency]);
 
   const sliderConfigs = Array.isArray(sliderConfig)
     ? sliderConfig
@@ -506,19 +517,31 @@ export const VerdictScreen: React.FC<VerdictScreenProps> = ({
     setShowPdf(false);
   }, [pdfFile]);
 
-  const currency = detectCurrency(verdict, jurisdiction);
+  const currency = detectCurrency(jurisdiction);
   const isUnsat = verdict?.status === 'UNSAT';
   const conflictCount = verdict?.conflicting_clause_ids.length ?? 0;
-  const conflictSet = new Set(verdict?.conflicting_clause_ids ?? []);
 
   const kpis = useMemo(() => {
     if (!verdict) return [];
-    return buildKpis(verdict, sliders, currency, baselineClauses);
-  }, [verdict, sliders, currency, baselineClauses]);
+    return buildKpis(verdict, sliders, currency);
+  }, [verdict, sliders, currency]);
 
-  // Build ordered list of clause entries from proof_traces
+  // Keep card order stable across live slider flips (UNSAT <-> SAT)
   const clauseEntries = useMemo(() => {
     if (!verdict) return [];
+    const conflictSet = new Set(verdict.conflicting_clause_ids);
+    const traceByClause = new Map<string, { statuteId: string | null; explanation: string }>();
+    verdict.proof_traces.forEach((trace) => {
+      trace.clause_ids.forEach((cid) => {
+        if (!traceByClause.has(cid)) {
+          traceByClause.set(cid, {
+            statuteId: trace.statute_id,
+            explanation: trace.explanation,
+          });
+        }
+      });
+    });
+
     const seen = new Set<string>();
     const entries: Array<{
       clauseId: string;
@@ -529,6 +552,28 @@ export const VerdictScreen: React.FC<VerdictScreenProps> = ({
       isConflict: boolean;
     }> = [];
     let num = 1;
+
+    // 1. Preserve original redline ordering so resolved cards flip to PASS in place
+    redlines.forEach((entry) => {
+      const cid = entry.clause_id;
+      if (seen.has(cid)) return;
+      seen.add(cid);
+      const isConflict = conflictSet.has(cid);
+      const activeTrace = traceByClause.get(cid);
+      const clause = baselineClauses.find((c) => c.clause_id === cid) ?? null;
+      entries.push({
+        clauseId: cid,
+        num: num++,
+        clause,
+        statuteId: activeTrace?.statuteId ?? entry.statute_id,
+        explanation: isConflict
+          ? (activeTrace?.explanation ?? entry.explanation)
+          : `Clause ${cid}: verified SAT under current simulated parameters.`,
+        isConflict,
+      });
+    });
+
+    // 2. Append any newly conflicting clauses not yet in redlines
     verdict.proof_traces.forEach((trace) => {
       trace.clause_ids.forEach((cid) => {
         if (seen.has(cid)) return;
@@ -544,8 +589,9 @@ export const VerdictScreen: React.FC<VerdictScreenProps> = ({
         });
       });
     });
+
     return entries;
-  }, [verdict, baselineClauses, conflictSet]);
+  }, [verdict, baselineClauses, redlines]);
 
   // Disclaimer
   const disclaimer =
@@ -640,7 +686,6 @@ export const VerdictScreen: React.FC<VerdictScreenProps> = ({
                 jurisdiction={jurisdiction}
                 currency={currency}
                 sliders={sliders}
-                verdict={verdict}
                 onSlide={onSlide}
               />
             ))}
