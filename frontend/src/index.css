@@ -942,28 +942,33 @@ p  { line-height: 1.6; color: var(--tx-secondary); }
 
 .juri-btn {
   font-family: var(--mono);
-  font-size: 0.6rem;
+  font-size: 0.65rem;
   font-weight: 700;
-  padding: 4px 10px;
-  border: none;
-  border-right: 1px solid var(--border-secondary);
-  background: var(--card);
-  color: var(--tx-secondary);
+  padding: 6px 12px;
+  border: 1.5px solid #47bfff;
+  border-right: 1.5px solid #47bfff;
+  background: rgba(71, 191, 255, 0.12);
+  color: #47bfff;
   cursor: pointer;
   letter-spacing: 0.04em;
-  transition: background 0.1s, color 0.1s;
+  transition: all 0.2s ease;
+  border-radius: 3px;
 }
 
-.juri-btn:last-child { border-right: none; }
+.juri-btn:last-child { border-right: 1.5px solid #47bfff; }
 
 .juri-btn.active {
   background: var(--tx);
   color: var(--card);
+  border-color: var(--tx);
 }
 
 .juri-btn:hover:not(.active) {
-  background: var(--canvas);
-  color: var(--tx);
+  background: rgba(71, 191, 255, 0.25);
+  color: #47bfff;
+  border-color: #47bfff;
+  box-shadow: 0 2px 6px rgba(71, 191, 255, 0.3);
+  transform: translateY(-1px);
 }
 
 .juri-btn:disabled {
