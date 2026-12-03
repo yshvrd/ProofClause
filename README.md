@@ -4,6 +4,10 @@
 
 ProofClause extracts structured obligations from legal contracts (PDF or text) and compiles them into formal mathematical constraints solved by Microsoft's **Z3 Theorem Prover**—producing deterministic `SAT` / `UNSAT` verdicts, minimal counterexamples, and interactive what-if simulations across **India**, **US (California)**, and **Internal Logic** modes.
 
+
+
+<img width="1440" height="815" alt="Screenshot 2026-12-03 at 11 08 22 PM" src="https://github.com/user-attachments/assets/bf308539-55e5-49dc-a0b4-8e4476cdc541" />
+
 ---
 
 ## Why ProofClause? (The Frankenstein Architecture)
@@ -113,6 +117,24 @@ ProofClause ships with **101 automated tests** covering unit tests, statutory ed
 ├── docker-compose.yml     # Full-stack containerized deployment
 └── LICENSE                # MIT License
 ```
+
+---
+
+## Screenshots 
+
+<img width="1440" height="815" alt="Screenshot 2026-12-03 at 11 08 35 PM" src="https://github.com/user-attachments/assets/6323f902-c493-4231-8c1e-6a2fbef70638" />
+
+
+
+<img width="1440" height="815" alt="Screenshot 2026-12-03 at 11 08 29 PM" src="https://github.com/user-attachments/assets/feb9c428-18e6-4f6e-88ef-fe57bbdf4208" />
+
+
+
+<img width="1440" height="815" alt="Screenshot 2026-12-03 at 11 08 35 PM" src="https://github.com/user-attachments/assets/2c43eb2f-cbfd-4196-ac05-e453ed13e31c" />
+
+
+
+<img width="1440" height="815" alt="Screenshot 2026-12-03 at 11 09 11 PM" src="https://github.com/user-attachments/assets/ab7951cd-228f-4425-84a7-54a23a75061a" />
 
 ---
 
