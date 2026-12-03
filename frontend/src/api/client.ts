@@ -12,12 +12,12 @@ import type {
   Verdict,
 } from '../types';
 
-// const BASE_URL: string =
-//   (import.meta.env.VITE_API_BASE_URL as string | undefined) ??
-//   // '';
-//   'http://localhost:8000';
 const BASE_URL: string =
-  import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000';
+  (import.meta.env.VITE_API_BASE_URL as string | undefined) ??
+  (typeof window !== 'undefined' &&
+  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+    ? 'http://localhost:8000'
+    : '');
 
 // ---- Helpers ------------------------------------------------------------
 
