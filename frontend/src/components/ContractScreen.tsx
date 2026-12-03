@@ -6,18 +6,30 @@
  *   two-box grid (custom contract | instant presets) → Run Formal Proof CTA
  */
 
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { extractPdf } from '../api/client';
-import type { Jurisdiction, PresetSummary } from '../types';
+import type { ClauseType, Jurisdiction, PresetSummary } from '../types';
 
-const PRESET_CLAUSE_TAGS: Record<string, string[]> = {
-  indian_residential_lease: ['Security Deposit', 'Late Fee Cap', 'Termination Notice'],
-  us_saas_subscription:     ['Auto-Renewal', 'Liability Cap', 'FTC Notice'],
-  internal_logic_check:     ['Pure Z3 Proof', 'No Statutes', 'Math Only'],
+const CLAUSE_TAG_LABELS: Record<ClauseType, string> = {
+  R1: 'Security Deposit',
+  R2: 'Late Fee Cap',
+  R3: 'Termination Notice',
+  R4: 'Auto-Renewal',
+  R5: 'Liability Cap',
+  R6: 'Uptime SLA',
 };
 
-function presetTags(presetId: string): string[] {
-  return PRESET_CLAUSE_TAGS[presetId] ?? ['Clause 1', 'Clause 2', 'Clause 3'];
+function presetTags(preset: PresetSummary): string[] {
+  const seen = new Set<string>();
+  const tags: string[] = [];
+  for (const clause of preset.clauses) {
+    const label = CLAUSE_TAG_LABELS[clause.type];
+    if (label && !seen.has(label)) {
+      seen.add(label);
+      tags.push(label);
+    }
+  }
+  return tags;
 }
 
 function juriLabel(j: Jurisdiction): string {
@@ -67,6 +79,11 @@ export const ContractScreen: React.FC<ContractScreenProps> = ({
   const [extractError, setExtractError] = useState<string | null>(null);
   const [fileBadge, setFileBadge] = useState<{ name: string; pages: number } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const filteredPresets = useMemo(
+    () => presets.filter((p) => p.jurisdiction === jurisdiction),
+    [presets, jurisdiction],
+  );
 
   const handleFile = useCallback(async (file: File) => {
     setExtractError(null);
@@ -182,7 +199,10 @@ export const ContractScreen: React.FC<ContractScreenProps> = ({
               value={sourceText}
               onChange={(e) => {
                 onChangeText(e.target.value);
-                if (fileBadge) setFileBadge(null);
+                if (fileBadge) {
+                  setFileBadge(null);
+                  onPdfSelect?.(null);
+                }
               }}
               rows={10}
               spellCheck={false}
@@ -199,7 +219,7 @@ export const ContractScreen: React.FC<ContractScreenProps> = ({
               </div>
             ) : (
               <div className="preset-list">
-                {presets.map((preset) => (
+                {filteredPresets.map((preset) => (
                   <div
                     key={preset.id}
                     className={`preset-item${selectedPresetId === preset.id ? ' selected' : ''}`}
@@ -217,7 +237,7 @@ export const ContractScreen: React.FC<ContractScreenProps> = ({
                     </div>
                     <div className="preset-item-meta">{currencyLabel(preset)}</div>
                     <div className="preset-item-tags">
-                      {presetTags(preset.id).map((tag) => (
+                      {presetTags(preset).map((tag) => (
                         <span key={tag} className="preset-tag">{tag}</span>
                       ))}
                     </div>

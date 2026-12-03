@@ -165,6 +165,7 @@ const App: React.FC = () => {
 
   const [dark, toggleDark] = useDarkMode();
   const [extracting, setExtracting] = useState(false);
+  const [pendingPresetId, setPendingPresetId] = useState<string | null>(null);
 
   // Derive preset name for display
   const presetName =
@@ -172,16 +173,20 @@ const App: React.FC = () => {
 
   // ---- Screen 2 handlers ----------------------------------------------
 
-  const handleSelectPreset = async (pid: string) => {
-    // Clear any custom text so the preset is used
+  const handleChangeText = (t: string) => {
+    if (pendingPresetId) setPendingPresetId(null);
+    setSourceText(t);
+  };
+
+  const handleSelectPreset = (pid: string) => {
+    setPendingPresetId(pid);
     setSourceText('');
-    await loadPreset(pid);
-    setScreen(3);
+    setPdfFile(null);
   };
 
   const handleRunProof = async () => {
-    if (presetId && !sourceText.trim()) {
-      // Already analyzed when preset was selected — just navigate
+    if (pendingPresetId) {
+      await loadPreset(pendingPresetId);
       setScreen(3);
       return;
     }
@@ -192,12 +197,15 @@ const App: React.FC = () => {
   };
 
   const handleJurisdictionChange = (j: Jurisdiction) => {
+    setPendingPresetId(null);
     setJurisdiction(j);
   };
 
   // ---- New check: return to Screen 1 ----------------------------------
   const handleNewCheck = () => {
+    setPendingPresetId(null);
     setSourceText('');
+    setPdfFile(null);
     setScreen(1);
   };
 
@@ -239,11 +247,14 @@ const App: React.FC = () => {
           sourceText={sourceText}
           loading={loading}
           extracting={extracting}
-          onChangeText={setSourceText}
+          onChangeText={handleChangeText}
           onSelectPreset={handleSelectPreset}
           onRunProof={handleRunProof}
-          onBackToCountry={() => setScreen(1)}
-          selectedPresetId={presetId}
+          onBackToCountry={() => {
+            setPendingPresetId(null);
+            setScreen(1);
+          }}
+          selectedPresetId={pendingPresetId}
           error={error}
           onExtractingChange={setExtracting}
           onPdfSelect={setPdfFile}
