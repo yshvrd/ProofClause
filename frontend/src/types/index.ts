@@ -95,6 +95,7 @@ export interface Verdict {
   counterexample: Counterexample | null;
   disclaimers: string[];
   session_id: string | null;
+  clauses?: Clause[];
 }
 
 // ---- Preset summary (GET /api/presets) ----------------------------------

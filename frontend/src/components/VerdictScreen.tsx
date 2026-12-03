@@ -506,12 +506,25 @@ export const VerdictScreen: React.FC<VerdictScreenProps> = ({
   baselineClauses,
   redlines,
   loading,
+  simulateMs,
   onSlide,
   onReset,
   onJurisdictionChange,
   onHighlightingStatus,
 }) => {
   const [showPdf, setShowPdf] = useState(false);
+  const [baselineVerdict, setBaselineVerdict] = useState<Verdict | null>(
+    () => (simulateMs === null ? verdict : null),
+  );
+
+  // Pin source document highlights to the original /api/analyze verdict (ignore slider simulations)
+  if (verdict && simulateMs === null && baselineVerdict !== verdict) {
+    setBaselineVerdict(verdict);
+  } else if (!verdict && baselineVerdict !== null) {
+    setBaselineVerdict(null);
+  }
+
+  const docVerdict = baselineVerdict ?? verdict;
 
   useEffect(() => {
     setShowPdf(false);
@@ -608,7 +621,7 @@ export const VerdictScreen: React.FC<VerdictScreenProps> = ({
         {pdfFile && showPdf ? (
           <DocumentPreview
             pdfFile={pdfFile}
-            verdict={verdict}
+            verdict={docVerdict}
             jurisdiction={jurisdiction}
             onShowText={() => setShowPdf(false)}
           />
@@ -616,7 +629,7 @@ export const VerdictScreen: React.FC<VerdictScreenProps> = ({
           <ContractDoc
             text={sourceText}
             title={presetName || pdfFile?.name || 'Contract'}
-            verdict={verdict}
+            verdict={docVerdict}
             jurisdiction={jurisdiction}
             onJurisdictionChange={onJurisdictionChange}
             onHighlightingStatus={onHighlightingStatus}
@@ -692,18 +705,17 @@ export const VerdictScreen: React.FC<VerdictScreenProps> = ({
           </div>
         )}
 
-        {/* Redlines panel */}
-        {!loading && (
+        {/* Redlines panel — stay visible whenever baseline violations exist, even after all flip SAT */}
+        {verdict && !loading && (
           <>
-            {isUnsat && (
+            {isUnsat || redlines.length > 0 ? (
               <RedlinesPanel
                 entries={redlines}
                 verdict={verdict}
                 jurisdiction={jurisdiction}
-                contractName={presetName || 'Contract'}
+                contractName={presetName || pdfFile?.name || 'Contract'}
               />
-            )}
-            {!isUnsat && (
+            ) : (
               <div
                 style={{
                   padding: '20px 18px',

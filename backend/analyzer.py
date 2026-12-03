@@ -173,6 +173,7 @@ async def analyze(request: AnalyzeRequest) -> Verdict:
 
     # Populate Verdict.session_id
     verdict.session_id = session_id
+    verdict.clauses = list(clauses)
 
     return verdict
 

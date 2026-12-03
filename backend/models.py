@@ -236,6 +236,7 @@ class Verdict(BaseModel):
     counterexample: Counterexample | None = None
     disclaimers: list[str] = Field(default_factory=list)
     session_id: str | None = None
+    clauses: list[Clause] = Field(default_factory=list)
 
 
 # Custom error for clause ID issues

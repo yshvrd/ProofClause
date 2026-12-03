@@ -109,10 +109,13 @@ function baselineValueForClause(
 /** Build a human-readable resolved value string from current sliders. */
 function resolvedValueFromSliders(
   clauseId: string,
+  clauses: Clause[],
   sliders: SliderState,
   currency: 'INR' | 'USD',
 ): string | null {
-  const type = clauseId.replace(/^(R[1-6]).*/, '$1');
+  const type =
+    clauses.find((cl) => cl.clause_id === clauseId)?.type ??
+    clauseId.replace(/^(R[1-6]).*/, '$1');
   if (type === 'R1') return fmtMoney(sliders.deposit_amount, currency);
   if (type === 'R2') return `Day ${sliders.days_late}`;
   if (type === 'R3')
@@ -140,25 +143,26 @@ function updateRedlines(
   const byClause = new Map<string, RedlineEntry>();
   existing.forEach((e) => byClause.set(e.clause_id, e));
 
-  // Update existing entries: resolve those no longer conflicting
+  // Update existing entries: resolve, keep SAT values live while dragging, or re-open on UNSAT
   const updated = existing.map((entry) => {
-    if (!entry.resolved && !conflictSet.has(entry.clause_id)) {
+    if (!conflictSet.has(entry.clause_id)) {
       return {
         ...entry,
         resolved: true,
-        resolved_at: now,
+        resolved_at: entry.resolved_at ?? now,
         resolved_value: fromSimulate
-          ? resolvedValueFromSliders(entry.clause_id, sliders, currency)
-          : null,
+          ? resolvedValueFromSliders(entry.clause_id, baselineClauses, sliders, currency)
+          : entry.resolved_value,
+        slider_override: fromSimulate ? sliders : entry.slider_override,
       };
     }
-    // Re-open if conflicting again after having been resolved
     if (entry.resolved && conflictSet.has(entry.clause_id)) {
       return {
         ...entry,
         resolved: false,
         resolved_at: null,
         resolved_value: null,
+        slider_override: fromSimulate ? sliders : null,
       };
     }
     return entry;
@@ -380,13 +384,15 @@ export function useAnalysis(): UseAnalysisReturn {
     const { data, ms } = await postAnalyze(req);
     initialSlidersRef.current = slidersFromVerdict(data, INITIAL_SLIDERS);
 
-    const presetClauses =
-      params.preset_id != null
-        ? (stateRef.current.presets.find((p) => p.id === params.preset_id)?.clauses ?? [])
-        : params.clauses ?? [];
+    const resolvedClauses =
+      data.clauses && data.clauses.length > 0
+        ? data.clauses
+        : params.preset_id != null
+          ? (stateRef.current.presets.find((p) => p.id === params.preset_id)?.clauses ?? [])
+          : params.clauses ?? [];
     dispatch({
       type: 'SET_VERDICT',
-      payload: { verdict: data, ms, clauses: presetClauses, jurisdiction },
+      payload: { verdict: data, ms, clauses: resolvedClauses, jurisdiction },
     });
     return data;
   };
