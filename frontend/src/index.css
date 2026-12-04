@@ -79,6 +79,21 @@
   color-scheme: dark;
 }
 
+/* ---- Theme reveal view transition ---- */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-old(root) {
+  z-index: 1;
+}
+
+::view-transition-new(root) {
+  z-index: 9999;
+}
+
 /* ---- Body & root ---- */
 body {
   margin: 0;
@@ -228,12 +243,19 @@ p  { line-height: 1.6; color: var(--tx-secondary); }
   cursor: pointer;
   border-color: var(--border-primary);
   color: var(--tx);
-  transition: background 0.1s, color 0.1s;
+  transition: background-color 150ms ease, color 150ms ease, transform 120ms ease, box-shadow 120ms ease;
 }
 
 .pill.pill-toggle:hover {
   background: var(--tx);
   color: var(--card);
+  transform: translate(-1px, -1px);
+  box-shadow: var(--shadow-hard-sm);
+}
+
+.pill.pill-toggle:active {
+  transform: translate(0, 0) scale(0.95);
+  box-shadow: none;
 }
 
 .pill.pill-new {

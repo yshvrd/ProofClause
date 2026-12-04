@@ -10,6 +10,7 @@
  */
 
 import React, { useEffect, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { ContractScreen } from './components/ContractScreen';
 import { CountryScreen } from './components/CountryScreen';
 import { IntroScreen } from './components/IntroScreen';
@@ -19,7 +20,11 @@ import type { Jurisdiction } from './types';
 
 // ---- Dark mode toggle ---------------------------------------------------
 
-function useDarkMode(): [boolean, () => void] {
+type ViewTransitionDoc = Document & {
+  startViewTransition?: (cb: () => void) => { ready: Promise<void> };
+};
+
+function useDarkMode(): [boolean, (e?: React.MouseEvent<HTMLButtonElement>) => void] {
   const [dark, setDark] = useState(() => {
     try {
       return localStorage.getItem('pc-dark') === '1';
@@ -29,17 +34,60 @@ function useDarkMode(): [boolean, () => void] {
   });
 
   useEffect(() => {
-    if (dark) {
-      document.documentElement.classList.add('dark');
-    } else {
-      document.documentElement.classList.remove('dark');
-    }
+    document.documentElement.classList.toggle('dark', dark);
     try {
       localStorage.setItem('pc-dark', dark ? '1' : '0');
     } catch { /* ignore */ }
   }, [dark]);
 
-  return [dark, () => setDark((d) => !d)];
+  const toggle = (e?: React.MouseEvent<HTMLButtonElement>) => {
+    const next = !dark;
+    const apply = () => {
+      document.documentElement.classList.toggle('dark', next);
+      try {
+        localStorage.setItem('pc-dark', next ? '1' : '0');
+      } catch { /* ignore */ }
+      flushSync(() => setDark(next));
+    };
+
+    const doc = document as ViewTransitionDoc;
+    if (
+      !doc.startViewTransition ||
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    ) {
+      apply();
+      return;
+    }
+
+    const rect = e?.currentTarget.getBoundingClientRect();
+    const x = rect ? rect.left + rect.width / 2 : window.innerWidth;
+    const y = rect ? rect.top + rect.height / 2 : 0;
+    const maxRadius = Math.hypot(
+      Math.max(x, window.innerWidth - x),
+      Math.max(y, window.innerHeight - y),
+    );
+
+    const transition = doc.startViewTransition(apply);
+    transition.ready
+      .then(() => {
+        document.documentElement.animate(
+          {
+            clipPath: [
+              `circle(0px at ${x}px ${y}px)`,
+              `circle(${maxRadius}px at ${x}px ${y}px)`,
+            ],
+          },
+          {
+            duration: 700,
+            easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            pseudoElement: '::view-transition-new(root)',
+          },
+        );
+      })
+      .catch(() => { /* ignore interrupted transition */ });
+  };
+
+  return [dark, toggle];
 }
 
 // ---- TopBar -------------------------------------------------------------
@@ -49,7 +97,7 @@ const STEP_LABELS = ['01 Country', '02 Contract', '03 Verdict'];
 interface TopBarProps {
   screen: 0 | 1 | 2 | 3;
   dark: boolean;
-  onToggleDark: () => void;
+  onToggleDark: (e: React.MouseEvent<HTMLButtonElement>) => void;
   onHome: () => void;
   analyzeMs: number | null;
   simulateMs: number | null;
